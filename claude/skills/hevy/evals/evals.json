@@ -1,0 +1,23 @@
+{
+  "skill_name": "hevy",
+  "evals": [
+    {
+      "id": 0,
+      "prompt": "log my lift in hevy: bench 185x5 x3, incline DB press 60s x10 x3, cable flys 30lbs x15 x3, 6:45-7:30am this morning",
+      "expected_output": "Resolves each exercise to the correct exercise_template_id via hevy_templates.sh (not a guessed ID), converts lbs to kg, builds a correct POST /v1/workouts body with 3 exercises and the right set counts/reps/weights, and (for this test) stops short of actually sending the write and shows the constructed request instead.",
+      "files": []
+    },
+    {
+      "id": 1,
+      "prompt": "what's my bench press PR and how has it trended over the last couple months in hevy?",
+      "expected_output": "Finds the correct bench press exercise_template_id, pulls real exercise history from the live API, correctly identifies the heaviest/PR set, and summarizes the trend using the user's actual data.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "what routines do I have saved in hevy, and what exercises are in my leg day one?",
+      "expected_output": "Lists the user's real saved routines from the live API and correctly identifies and lists the exercises in whichever routine is the leg day one.",
+      "files": []
+    }
+  ]
+}

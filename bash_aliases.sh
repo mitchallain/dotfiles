@@ -147,13 +147,6 @@ fi
 ## COMMAND ALTERNATIVES
 ## Replace some common commands with fancier alternatives from this century
 
-# bat - better cat
-# when installed via debian, executable is batcat
-# must be linked with `ln -s /usr/bin/batcat ~/.local/bin/bat`
-if [ -x "$(command -v bat)" ]; then
-    alias cat="bat"
-fi
-
 # exa - better ls
 if [ -x "$(command -v exa)" ]; then
     alias lx="exa -lga --icons -s name"

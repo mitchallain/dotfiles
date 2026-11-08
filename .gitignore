@@ -27,6 +27,8 @@ claude/session-env
 claude/sessions
 claude/settings.backup*
 claude/shell-snapshots
+claude/skills/plannotator*
+claude/skills/synced
 claude/state
 claude/stats-cache.json
 claude/statsig
