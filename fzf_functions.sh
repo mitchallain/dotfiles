@@ -195,30 +195,30 @@ fshow() {
   FZF-EOF"
 }
 
-alias glNoGraph='git log --color=always --format="%C(auto)%h%d %s %C(black)%C(bold)%cr% C(auto)%an" "$@"'
-_gitLogLineToHash="echo {} | grep -o '[a-f0-9]\{7\}' | head -1"
-_viewGitLogLine="$_gitLogLineToHash | xargs -I % sh -c 'git show --color=always % | diff-so-fancy'"
+_gitLogLineToHash="echo {} | grep -o '[a-f0-9]\{7,\}' | head -1"
+_viewGitLogLine="$_gitLogLineToHash | xargs -I % sh -c 'if command -v delta >/dev/null 2>&1; then git show --color=always % | delta --paging=never; elif command -v diff-so-fancy >/dev/null 2>&1; then git show --color=always % | diff-so-fancy; else git show --color=always %; fi'"
 
 # fcoc_preview     : checkout git commit with previews
 # -----------------:-----------------------------------------------------------------
 fcoc_preview() {
   local commit
-  commit=$( glNoGraph |
+  commit=$( git log --color=always --format="%C(auto)%h%d %s %C(black)%C(bold)%cr %C(auto)%an" "$@" |
     fzf --no-sort --reverse --tiebreak=index --no-multi \
     --ansi --preview="$_viewGitLogLine" ) &&
-    git checkout $(echo "$commit" | sed "s/ .*//")
+    git checkout "$(echo "$commit" | sed "s/ .*//")"
 }
 
 # fcommit          : browse commits and return the shortened sha1
 fcommit() {
-  glNoGraph | fzf --no-sort --reverse --tiebreak=index --no-multi \
+  git log --color=always --format="%C(auto)%h%d %s %C(black)%C(bold)%cr %C(auto)%an" "$@" |
+    fzf --no-sort --reverse --tiebreak=index --no-multi \
     --ansi --preview="$_viewGitLogLine" | sed "s/ .*//"
 }
 
 # fshow_preview - git commit browser with previews
 # -----------------:-----------------------------------------------------------------
 fshow_preview() {
-  glNoGraph |
+  git log --color=always --format="%C(auto)%h%d %s %C(black)%C(bold)%cr %C(auto)%an" "$@" |
     fzf --no-sort --reverse --tiebreak=index --no-multi \
     --ansi --preview="$_viewGitLogLine" \
     --header "enter to view, alt-y to copy hash" \
@@ -235,46 +235,9 @@ if [ -x "$HOME/bin/fbook.rb" ]; then
     alias fbook="$HOME/bin/fbook.rb"
 fi
 
-# fhist            : search chrome browser history
-# -----------------:-----------------------------------------------------------------
-export -f xopen
-fhist() {
-    local cols sep google_history
-    cols=$(( COLUMNS / 3 ))
-    sep='{::}'
-
-    if [ "$(uname)" = "Darwin" ]; then
-        google_history="$HOME/Library/Application Support/Google/Chrome/Default/History"
-    else
-        google_history="$HOME/.config/google-chrome/Default/History"
-    fi
-    \cp -f "$google_history" /tmp/h
-    sqlite3 -separator $sep /tmp/h \
-        "select substr(title, 1, $cols), url
-            from urls order by last_visit_time desc" |
-                awk -F $sep '{printf "%-'$cols's  \x1b[36m%s\x1b[m\n", $1, $2}' |
-                fzf --ansi --multi | sed 's#.*\(https*://\)#\1#' | xargs bash -c 'xopen "$@"' _ {}
-}
-
 # fuzzy global man page search
 fman() {
     man -k . | fzf --prompt='Man> ' | awk '{print $1}' | xargs -r man
-}
-
-# fuzzy full-text search of markdown notes
-# TODO: improve
-fnotes() {
-    local bdir
-    bdir=$(pwd)
-    local ndir="/home/mallain/Google Drive/05 Notes"
-    cd "$ndir" > /dev/null 2>&1 || exit 1
-
-    local cmd="nvim"
-    ag --nobreak --noheading . \
-        | fzf -m --delimiter=":" --preview "set -x && cat -n {1}" \
-        | cut -d':' -f1-2 | xargs -d '\n' $cmd
-
-    cd "$bdir" > /dev/null 2>&1 || return
 }
 
 # fuzzy full-text search current directory and open in editor
@@ -287,46 +250,6 @@ fthis() {
 fif() {
     if [ ! "$#" -gt 0 ]; then echo "Need a string to search for!"; return 1; fi
     rg --files-with-matches --no-messages "$1" | fzf --preview "highlight -O ansi -l {} 2> /dev/null | rg --colors 'match:bg:yellow' --ignore-case --pretty --context 10 '$1' || rg --ignore-case --pretty --context 10 '$1' {}"
-}
-
-fcd() {
-    local dir
-    dir=$(find "${1:-.}" -path '*/\.*' -prune \
-        -o -type d -print 2> /dev/null | fzf +m --preview="tree -L 2 {}") &&
-        cd "$dir" || exit 1
-    }
-
-# fopen            : open one or more files with xdg-open
-#                  : use tab to multi-select in fzf view
-# -----------------:-----------------------------------------------------------------
-fopen() {
-    IFS=$'\n' files=($(fzf-tmux --query="$1" --multi --select-1 --exit-0))
-    [[ -n "$files" ]] && xopen "${files[@]}"
-}
-
-# fedit            : Select a file from fuzzy listing to edit
-#                  :   - CTRL-O to open subl
-#                  :   - CTRL-E or Enter key to open with the $EDITOR
-# -----------------:-----------------------------------------------------------------
-fedit () {
-    IFS=$'\n' out=("$(fzf-tmux --query="$1" --exit-0 --expect=ctrl-o,ctrl-e)")
-    key=$(head -1 <<< "$out")
-    file=$(head -2 <<< "$out" | tail -1)
-    if [ -n "$file" ]; then
-        [ "$key" = ctrl-o ] && subl "$file" || ${EDITOR:-vim} "$file"
-    fi
-}
-
-# fe               : Open selected file(s) with vim in multiple tabs
-#                  :   - Bypass fuzzy finder if there's only one match (--select-1)
-#                  :   - Exit if there's no match (--exit-0)
-# -----------------:-----------------------------------------------------------------
-fe() {
-    IFS=$'\n' files=($(fzf-tmux --query="$1" --multi --select-1 --exit-0))
-    # [[ -n "$files" ]] && ${EDITOR:-vim} "${files[@]}"
-
-  # use vim over $EDITOR so that -p option can be passed reliably
-  [[ -n "$files" ]] && vim -p  "${files[@]}"
 }
 
 # fuzzy search list of processes owned by current user and SIGKILL selections
@@ -383,8 +306,9 @@ frosnode() {
 frospack() {
   local pack
   pack=$(rospack list | fzf --preview "cat {2}/package.xml" | awk '{print $2}')
+  [[ -z "$pack" ]] && return
   echo "cd $pack"
-  cd "$pack" || exit 1
+  cd "$pack" || return 1
 }
 
 frosparam() {

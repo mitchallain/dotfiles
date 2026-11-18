@@ -41,11 +41,126 @@
  * (`RG_REPLACE_OK` / `rg-replace-ok`) still runs the command exactly as typed.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import type { BashToolCallEvent, ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 
 const RG_NAMES = new Set(["rg", "ripgrep"]);
 const BYPASS_MARKER = "rg-replace-ok";
+
+/** Short options in ripgrep that consume a value (either attached or next token). */
+const RG_SHORT_OPTS_WITH_ARG = new Set([
+	"e",
+	"f",
+	"E",
+	"m",
+	"j",
+	"g",
+	"d",
+	"t",
+	"T",
+	"A",
+	"B",
+	"C",
+	"M",
+	"r",
+]);
+
+/** Long options in ripgrep that consume the next token when not passed with `=`. */
+const RG_LONG_OPTS_WITH_ARG = new Set([
+	"--regexp",
+	"--file",
+	"--pre",
+	"--pre-glob",
+	"--dfa-size-limit",
+	"--encoding",
+	"--engine",
+	"--max-count",
+	"--regex-size-limit",
+	"--threads",
+	"--glob",
+	"--iglob",
+	"--ignore-file",
+	"--max-depth",
+	"--max-filesize",
+	"--type",
+	"--type-not",
+	"--type-add",
+	"--type-clear",
+	"--after-context",
+	"--before-context",
+	"--color",
+	"--colors",
+	"--context",
+	"--context-separator",
+	"--field-context-separator",
+	"--field-match-separator",
+	"--hostname-bin",
+	"--hyperlink-format",
+	"--max-columns",
+	"--path-separator",
+	"--replace",
+	"--sort",
+	"--sortr",
+	"--generate",
+]);
+
+const ENV_OPTS_WITH_ARG = new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]);
+const SUDO_OPTS_WITH_ARG = new Set([
+	"-u",
+	"--user",
+	"-g",
+	"--group",
+	"-C",
+	"--close-from",
+	"-D",
+	"--chdir",
+	"-R",
+	"--chroot",
+	"-T",
+	"--command-timeout",
+	"-h",
+	"--host",
+	"-p",
+	"--prompt",
+	"-r",
+	"--role",
+	"-t",
+	"--type",
+	"-U",
+	"--other-user",
+]);
+const XARGS_OPTS_WITH_ARG = new Set([
+	"-I",
+	"-J",
+	"-L",
+	"-n",
+	"-P",
+	"-s",
+	"-d",
+	"-a",
+	"-E",
+	"--replace",
+	"--max-lines",
+	"--max-args",
+	"--max-procs",
+	"--max-chars",
+	"--delimiter",
+	"--arg-file",
+	"--eof",
+]);
+
+interface ShellToken {
+	raw: string;
+	value: string;
+	start: number;
+	end: number;
+	quoted: boolean;
+	isRedirect?: boolean;
+	redirectNeedsTarget?: boolean;
+}
+
+function isBashToolCall(event: ToolCallEvent): event is BashToolCallEvent {
+	return event.toolName === "bash";
+}
 
 /** Strip every lowercase `r` (=--replace) from a bundled short-flag cluster. */
 function stripReplaceFlag(cluster: string): string {
@@ -53,133 +168,555 @@ function stripReplaceFlag(cluster: string): string {
 }
 
 /** Strip a leading path so `/usr/bin/rg` compares equal to `rg`. */
-function basename(token: string): string {
-	const cleaned = token.replace(/^['"]|['"]$/g, "");
-	return cleaned.split("/").pop() ?? cleaned;
+function basename(value: string): string {
+	return value.split("/").pop() ?? value;
 }
 
-/**
- * A single-dash short-flag cluster (2+ letters) that bundles a lowercase `r`
- * with other flags — the accidental `--replace` case. Lone `-r` (its own
- * token) and long `--replace` never match.
- */
-function isDangerousCluster(token: string): boolean {
-	if (!/^-[A-Za-z]{2,}$/.test(token)) return false; // short cluster, not `--long`
-	return token.slice(1).includes("r"); // lowercase r == --replace
-}
+const REDIRECT_OPS = ["<<<", "<<-", ">>", ">&", "<&", "<>", ">|", "<<", "&>>", "&>", ">", "<"];
 
-/**
- * Split a compound command into top-level segments, respecting quotes so a
- * `|` or `;` inside a quoted pattern doesn't create a spurious boundary.
- * Breaks on ; & | newline and grouping parens (covers && and ||).
- */
-function splitSegments(command: string): string[] {
-	return splitSegmentsWithSeparators(command)
-		.filter((piece) => !piece.isSeparator)
-		.map((piece) => piece.text);
-}
-
-type CommandPiece = { text: string; isSeparator: boolean };
-
-/**
- * Like {@link splitSegments} but preserves the separator characters as their
- * own pieces so a command can be rebuilt exactly. Quotes are respected so a
- * separator inside a quoted pattern doesn't create a spurious boundary.
- */
-function splitSegmentsWithSeparators(command: string): CommandPiece[] {
-	const pieces: CommandPiece[] = [];
-	let current = "";
-	let quote: '"' | "'" | null = null;
-	const flush = () => {
-		pieces.push({ text: current, isSeparator: false });
-		current = "";
-	};
-	for (let i = 0; i < command.length; i++) {
-		const ch = command[i];
-		if (quote) {
-			if (ch === quote) quote = null;
-			current += ch;
-			continue;
-		}
-		if (ch === '"' || ch === "'") {
-			quote = ch;
-			current += ch;
-			continue;
-		}
-		if (ch === ";" || ch === "|" || ch === "&" || ch === "\n" || ch === "(" || ch === ")") {
-			flush();
-			pieces.push({ text: ch, isSeparator: true });
-			continue;
-		}
-		current += ch;
-	}
-	flush();
-	return pieces;
-}
-
-/**
- * Return the first offending flag token in a command, or null. A cluster is
- * only flagged once we've seen an `rg`/`ripgrep` token earlier in the same
- * segment, so unrelated tools (e.g. `sed -rn`) are never blocked.
- */
-export function findRgReplaceFootgun(command: string): string | null {
-	for (const segment of splitSegments(command)) {
-		const tokens = segment.trim().split(/\s+/).filter(Boolean);
-		let sawRg = false;
-		for (const token of tokens) {
-			if (RG_NAMES.has(basename(token))) {
-				sawRg = true;
-				continue;
-			}
-			if (sawRg && isDangerousCluster(token)) return token;
-		}
+function matchRedirectOp(command: string, index: number): string | null {
+	for (const op of REDIRECT_OPS) {
+		if (command.startsWith(op, index)) return op;
 	}
 	return null;
 }
 
 /**
- * Rewrite a command that trips the footgun by stripping the accidental `r`
- * from every offending bundled cluster after an `rg`/`ripgrep` in each shell
- * segment. Returns the fixed command plus the list of `original -> fixed`
- * flag rewrites, or null if nothing was rewritten.
+ * Tokenize a shell command into top-level command segments while preserving
+ * exact source spans (`start`/`end`) for in-place autofix rewrites.
  *
- * Reconstruction preserves original whitespace: within a segment we split on
- * whitespace-capturing groups and only replace whole flag tokens, so quoted
- * patterns (which never match the cluster regex) are left untouched.
+ * Respects single quotes, double quotes, backslash escapes (including `\\\n`
+ * line continuations), `#` comments, I/O redirections (`2>&1`, `>/dev/null`),
+ * and command separators (`;`, `|`, `||`, `&`, `&&`, `\n`, `(`, `)`, `` ` ``).
+ */
+function tokenizeSegments(command: string): ShellToken[][] {
+	const segments: ShellToken[][] = [];
+	let currentSegment: ShellToken[] = [];
+
+	let inToken = false;
+	let tokenStart = 0;
+	let value = "";
+	let quoted = false;
+
+	const flushToken = (end: number) => {
+		if (!inToken) return;
+		currentSegment.push({
+			raw: command.slice(tokenStart, end),
+			value,
+			start: tokenStart,
+			end,
+			quoted,
+		});
+		inToken = false;
+		value = "";
+		quoted = false;
+	};
+
+	const flushSegment = (end: number) => {
+		flushToken(end);
+		if (currentSegment.length > 0) {
+			const cleaned: ShellToken[] = [];
+			for (let k = 0; k < currentSegment.length; k++) {
+				const tok = currentSegment[k];
+				if (tok.isRedirect) continue;
+				if (tok.redirectNeedsTarget) {
+					k += 1; // also skip the target filename/fd token
+					continue;
+				}
+				cleaned.push(tok);
+			}
+			if (cleaned.length > 0) segments.push(cleaned);
+			currentSegment = [];
+		}
+	};
+
+	let i = 0;
+	while (i < command.length) {
+		const ch = command[i];
+
+		// Unquoted backslash-newline is a shell line continuation.
+		if (ch === "\\" && command[i + 1] === "\n") {
+			i += 2;
+			continue;
+		}
+
+		if (!inToken) {
+			if (ch === " " || ch === "\t" || ch === "\r") {
+				i += 1;
+				continue;
+			}
+			if (ch === "#") {
+				while (i < command.length && command[i] !== "\n") i += 1;
+				continue;
+			}
+		}
+
+		// Redirections: optional unquoted fd digits at token start followed by `<`/`>` op,
+		// or `&>` / `&>>` when starting a new token.
+		const canStartRedirect =
+			(!inToken && (ch === "<" || ch === ">" || (ch === "&" && command[i + 1] === ">"))) ||
+			(inToken && !quoted && /^\d+$/.test(value) && (ch === "<" || ch === ">"));
+		if (canStartRedirect) {
+			const op = matchRedirectOp(command, i);
+			if (op) {
+				const redirStart = inToken ? tokenStart : i;
+				inToken = false;
+				value = "";
+				quoted = false;
+				i += op.length;
+				// Read any attached redirect target (e.g. `2>&1`, `>/dev/null`).
+				const targetStart = i;
+				while (i < command.length) {
+					const tc = command[i];
+					if (
+						tc === " " ||
+						tc === "\t" ||
+						tc === "\r" ||
+						tc === "\n" ||
+						tc === ";" ||
+						tc === "|" ||
+						tc === "&" ||
+						tc === "(" ||
+						tc === ")" ||
+						tc === "`" ||
+						tc === "<" ||
+						tc === ">"
+					) {
+						break;
+					}
+					if (tc === "'") {
+						i += 1;
+						while (i < command.length && command[i] !== "'") i += 1;
+						if (i < command.length) i += 1;
+					} else if (tc === '"') {
+						i += 1;
+						while (i < command.length && command[i] !== '"') {
+							if (command[i] === "\\" && i + 1 < command.length) i += 2;
+							else i += 1;
+						}
+						if (i < command.length) i += 1;
+					} else if (tc === "\\" && i + 1 < command.length) {
+						i += 2;
+					} else {
+						i += 1;
+					}
+				}
+				const hasAttachedTarget = i > targetStart;
+				currentSegment.push({
+					raw: command.slice(redirStart, i),
+					value: command.slice(redirStart, i),
+					start: redirStart,
+					end: i,
+					quoted: false,
+					isRedirect: hasAttachedTarget,
+					redirectNeedsTarget: !hasAttachedTarget,
+				});
+				continue;
+			}
+		}
+
+		// Segment separators outside quotes.
+		if (ch === "\n" || ch === ";" || ch === "(" || ch === ")" || ch === "`") {
+			flushSegment(i);
+			i += 1;
+			continue;
+		}
+		if (ch === "|") {
+			flushSegment(i);
+			i += command[i + 1] === "|" ? 2 : 1;
+			continue;
+		}
+		if (ch === "&") {
+			flushSegment(i);
+			i += command[i + 1] === "&" ? 2 : 1;
+			continue;
+		}
+
+		// Horizontal whitespace ends the current token.
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			flushToken(i);
+			i += 1;
+			continue;
+		}
+
+		if (ch === "'") {
+			if (!inToken) {
+				inToken = true;
+				tokenStart = i;
+			}
+			quoted = true;
+			i += 1;
+			while (i < command.length && command[i] !== "'") {
+				value += command[i];
+				i += 1;
+			}
+			if (i < command.length) i += 1;
+			continue;
+		}
+
+		if (ch === '"') {
+			if (!inToken) {
+				inToken = true;
+				tokenStart = i;
+			}
+			quoted = true;
+			i += 1;
+			while (i < command.length && command[i] !== '"') {
+				if (command[i] === "\\" && i + 1 < command.length) {
+					const next = command[i + 1];
+					if (next === "\n") {
+						i += 2;
+					} else if (next === '"' || next === "\\" || next === "$" || next === "`") {
+						value += next;
+						i += 2;
+					} else {
+						value += command[i];
+						i += 1;
+					}
+				} else {
+					value += command[i];
+					i += 1;
+				}
+			}
+			if (i < command.length) i += 1;
+			continue;
+		}
+
+		if (ch === "\\") {
+			if (!inToken) {
+				inToken = true;
+				tokenStart = i;
+			}
+			quoted = true;
+			if (i + 1 < command.length) {
+				value += command[i + 1];
+				i += 2;
+			} else {
+				value += "\\";
+				i += 1;
+			}
+			continue;
+		}
+
+		if (!inToken) {
+			inToken = true;
+			tokenStart = i;
+		}
+		value += ch;
+		i += 1;
+	}
+
+	flushSegment(command.length);
+	return segments;
+}
+
+function isEnvAssignment(token: ShellToken): boolean {
+	return !token.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.value);
+}
+
+/**
+ * Find the index of the actual executed command token in `tokens`, skipping
+ * leading `VAR=val` assignments and transparent command wrappers (`env`,
+ * `sudo`, `command`, `nohup`, `nice`, `timeout`, `stdbuf`, `xargs`, etc.).
+ * Returns `-1` when no command is executed (e.g. `command -v rg`).
+ */
+function findCommandIndex(tokens: ShellToken[]): number {
+	let idx = 0;
+	while (idx < tokens.length) {
+		if (isEnvAssignment(tokens[idx])) {
+			idx += 1;
+			continue;
+		}
+
+		const cmd = basename(tokens[idx].value);
+
+		if (cmd === "env") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const tok = tokens[idx];
+				const v = tok.value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (isEnvAssignment(tok)) {
+					idx += 1;
+					continue;
+				}
+				if (ENV_OPTS_WITH_ARG.has(v)) {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		if (cmd === "sudo") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (SUDO_OPTS_WITH_ARG.has(v)) {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		if (cmd === "command") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					// `command -v rg` / `command -V rg` only looks up `rg`, never runs it.
+					if (/^-[A-Za-z]*[vV]/.test(v)) return -1;
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		if (cmd === "builtin" || cmd === "exec" || cmd === "nohup" || cmd === "time") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (cmd === "exec" && v === "-a") {
+					idx += 2;
+					continue;
+				}
+				if (cmd === "time" && (v === "-f" || v === "-o" || v === "--format" || v === "--output")) {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		if (cmd === "nice") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (v === "-n" || v === "--adjustment") {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		if (cmd === "timeout") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (v === "-k" || v === "-s" || v === "--kill-after" || v === "--signal") {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			idx += 1; // skip mandatory DURATION argument
+			continue;
+		}
+
+		if (cmd === "stdbuf") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (v === "-i" || v === "-o" || v === "-e" || v === "--input" || v === "--output" || v === "--error") {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		if (cmd === "xargs") {
+			idx += 1;
+			while (idx < tokens.length) {
+				const v = tokens[idx].value;
+				if (v === "--") {
+					idx += 1;
+					break;
+				}
+				if (XARGS_OPTS_WITH_ARG.has(v)) {
+					idx += 2;
+					continue;
+				}
+				if (v.startsWith("-") && v !== "-") {
+					idx += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+
+		return idx;
+	}
+	return -1;
+}
+
+/**
+ * Scan all segments of `command` and return every offending short-flag cluster
+ * token passed to an `rg`/`ripgrep` command.
+ */
+function findOffendingTokens(command: string): ShellToken[] {
+	const hits: ShellToken[] = [];
+
+	for (const segment of tokenizeSegments(command)) {
+		const cmdIdx = findCommandIndex(segment);
+		if (cmdIdx < 0 || !RG_NAMES.has(basename(segment[cmdIdx].value))) continue;
+
+		let expectingArg = false;
+		for (let i = cmdIdx + 1; i < segment.length; i++) {
+			const tok = segment[i];
+			const val = tok.value;
+
+			if (expectingArg) {
+				expectingArg = false;
+				continue;
+			}
+			if (val === "--") {
+				break; // everything after `--` is positional
+			}
+			if (val.startsWith("--")) {
+				if (!val.includes("=") && RG_LONG_OPTS_WITH_ARG.has(val)) {
+					expectingArg = true;
+				}
+				continue;
+			}
+			if (!val.startsWith("-") || val === "-") {
+				continue;
+			}
+
+			const chars = val.slice(1);
+			if (chars.length === 1) {
+				if (RG_SHORT_OPTS_WITH_ARG.has(chars)) {
+					expectingArg = true;
+				}
+				continue;
+			}
+
+			// Bundled short-flag cluster (2+ flag characters).
+			if (!/^[A-Za-z0.]{2,}$/.test(chars)) continue;
+
+			for (let k = 0; k < chars.length; k++) {
+				const ch = chars[k];
+				if (ch === "r") {
+					// Only flag clusters that bundle `r` with at least one other short flag
+					// (so `-rr` = `-r r` is treated as intentional replacement and never stripped to `-`).
+					if (chars.replace(/r/g, "").length > 0) {
+						hits.push(tok);
+					}
+					break;
+				}
+				if (RG_SHORT_OPTS_WITH_ARG.has(ch)) {
+					// An option-taking flag before `r` (e.g. `-tr`, `-er`, `-gr`, `-A2`)
+					// consumes the rest of the cluster (or the next token if last).
+					if (k === chars.length - 1) {
+						expectingArg = true;
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	return hits;
+}
+
+/**
+ * Return the first offending flag token in a command, or null. A cluster is
+ * only flagged when passed in option position to an `rg`/`ripgrep` command.
+ */
+export function findRgReplaceFootgun(command: string): string | null {
+	const hits = findOffendingTokens(command);
+	return hits.length > 0 ? hits[0].value : null;
+}
+
+/**
+ * Rewrite a command that trips the footgun by stripping the accidental `r`
+ * from every offending bundled cluster passed to `rg`/`ripgrep`. Returns the
+ * fixed command plus the list of `original -> fixed` flag rewrites, or null if
+ * nothing was rewritten.
  */
 export function fixRgReplaceFootgun(
 	command: string,
 ): { command: string; rewrites: Array<{ from: string; to: string }> } | null {
+	const hits = findOffendingTokens(command);
+	if (hits.length === 0) return null;
+
 	const rewrites: Array<{ from: string; to: string }> = [];
-	// Split into segments while keeping the separators so we can rejoin exactly.
-	const pieces = splitSegmentsWithSeparators(command);
-	const fixedPieces = pieces.map((piece) => {
-		if (piece.isSeparator) return piece.text;
-		// Whitespace-preserving token split: alternating token / space chunks.
-		const chunks = piece.text.split(/(\s+)/);
-		let sawRg = false;
-		for (let i = 0; i < chunks.length; i++) {
-			const chunk = chunks[i];
-			if (!chunk || /^\s+$/.test(chunk)) continue;
-			if (RG_NAMES.has(basename(chunk))) {
-				sawRg = true;
-				continue;
-			}
-			if (sawRg && isDangerousCluster(chunk)) {
-				const fixed = stripReplaceFlag(chunk);
-				rewrites.push({ from: chunk, to: fixed });
-				chunks[i] = fixed;
-			}
-		}
-		return chunks.join("");
-	});
-	if (rewrites.length === 0) return null;
-	return { command: fixedPieces.join(""), rewrites };
+	let out = "";
+	let cursor = 0;
+	for (const hit of hits) {
+		const fixed = stripReplaceFlag(hit.value);
+		rewrites.push({ from: hit.raw, to: fixed });
+		out += command.slice(cursor, hit.start) + fixed;
+		cursor = hit.end;
+	}
+	out += command.slice(cursor);
+	return { command: out, rewrites };
 }
 
 export default function rgReplaceGuard(pi: ExtensionAPI) {
 	pi.on("tool_call", (event, ctx) => {
-		if (!isToolCallEventType("bash", event)) return;
+		if (!isBashToolCall(event)) return;
 
 		const command = event.input.command;
 		if (!command) return;

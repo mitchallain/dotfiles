@@ -28,6 +28,12 @@ interface Effects {
 	notify(notification: CompletionNotification): void;
 }
 
+export interface FocusTarget {
+	focused: boolean;
+	listeners?: Set<(focused: boolean) => void>;
+	on?(listener: (focused: boolean) => void): () => void;
+}
+
 /** Session-owned reactions to a shared FSM; no stale reload-global closures. */
 export class FocusController {
 	private active = false;
@@ -35,9 +41,9 @@ export class FocusController {
 	private generation = 0;
 	private unsubscribe: (() => void) | undefined;
 	readonly fsm: FocusFSM;
-	private focus: { focused: boolean };
+	private focus: FocusTarget;
 	private effects: Effects;
-	constructor(fsm: FocusFSM, focus: { focused: boolean }, effects: Effects) {
+	constructor(fsm: FocusFSM, focus: FocusTarget, effects: Effects) {
 		this.fsm = fsm;
 		this.focus = focus;
 		this.effects = effects;
@@ -73,7 +79,13 @@ export class FocusController {
 		if (this.fsm.state === "notify") await this.fsm.transition("idle");
 	}
 	async setFocused(focused: boolean): Promise<void> {
+		const changed = this.focus.focused !== focused;
 		this.focus.focused = focused;
+		if (changed && this.focus.listeners) {
+			for (const listener of this.focus.listeners) {
+				try { listener(focused); } catch { /* never break focus handling */ }
+			}
+		}
 		if (focused) await this.input();
 	}
 	async settled(branch: SessionEntry[], cwd: string): Promise<void> {

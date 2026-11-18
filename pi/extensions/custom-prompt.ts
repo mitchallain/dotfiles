@@ -22,11 +22,6 @@
  * extension paints it on the input box's top border.
  */
 
-import { watch, type FSWatcher } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { complete, type Message } from "@earendil-works/pi-ai";
 import {
@@ -38,6 +33,7 @@ import {
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
+	type AutocompleteItem,
 	CURSOR_MARKER,
 	type EditorTheme,
 	truncateToWidth,
@@ -50,6 +46,10 @@ import {
 	extractMidPromptSlashPrefix,
 	transformPromptWithInlineSkills,
 } from "./claude-skills/inline-skills.ts";
+import {
+	createAtPathAutocompleteProvider,
+	createWorkspaceFffHandle,
+} from "./custom-prompt/at-autocomplete.ts";
 
 // ---------- focus FSM (cross-extension singleton) ----------
 //
@@ -190,18 +190,24 @@ function sanitizeName(raw: string): string | null {
 	return s;
 }
 
-// ---------- tmux pane focus cursor ----------
+// ---------- terminal focus (cross-extension singleton) ----------
+//
+// focus.ts tracks DECSET 1004 terminal focus (\x1b[I / \x1b[O, which tmux
+// also emits on pane/window switches when `focus-events on` is set) on
+// globalThis under Symbol.for("pi-focus/terminal"). Subscribing in-process
+// avoids shelling out to `tmux set-hook` or spawning `run-shell` on every
+// pane focus transition.
 
-const TMUX_PANE = process.env.TMUX_PANE;
-const TMUX_HOOK_ID = process.pid;
-const TMUX_STATE_DIR = join(tmpdir(), "pi-tmux-pane-cursor");
-const TMUX_STATE_FILE = TMUX_PANE
-	? join(TMUX_STATE_DIR, `pane-${TMUX_PANE.replace(/[^a-zA-Z0-9_.-]/g, "_")}-${TMUX_HOOK_ID}.state`)
-	: undefined;
-const TMUX_TIMEOUT_MS = 500;
+interface TerminalFocusHandle {
+	readonly focused: boolean;
+	on?(listener: (focused: boolean) => void): () => void;
+}
 
-function shellQuote(value: string): string {
-	return `'${value.replace(/'/g, `'\\''`)}'`;
+const TERMINAL_FOCUS_KEY = Symbol.for("pi-focus/terminal");
+
+function getTerminalFocus(): TerminalFocusHandle | null {
+	const inst = (globalThis as Record<symbol, unknown>)[TERMINAL_FOCUS_KEY];
+	return (inst as TerminalFocusHandle | undefined) ?? null;
 }
 
 function stripFakeCursor(line: string): string {
@@ -230,80 +236,12 @@ export default function (pi: ExtensionAPI) {
 	let generating = false;
 	let activeTui: TUI | undefined;
 	let unsubscribeFocus: (() => void) | null = null;
+	let unsubscribeTerminalFocus: (() => void) | null = null;
 
-	// Tmux pane focus state.
-	let isTmuxPaneFocused = true;
-	let tmuxHooksInstalled = false;
-	let tmuxStateWatcher: FSWatcher | undefined;
+	// Pane focus state (driven in-process by focus.ts DECSET 1004 events).
+	let isTmuxPaneFocused = getTerminalFocus()?.focused ?? true;
 	let currentEditor: SessionNameBorderEditor | null = null;
-
-	async function runTmux(args: string[]): Promise<void> {
-		await pi.exec("tmux", args, { timeout: TMUX_TIMEOUT_MS });
-	}
-
-	async function applyTmuxState(): Promise<void> {
-		if (!TMUX_STATE_FILE) return;
-		try {
-			const nextFocused = (await readFile(TMUX_STATE_FILE, "utf8")).trim() !== "0";
-			if (nextFocused === isTmuxPaneFocused) return;
-			isTmuxPaneFocused = nextFocused;
-			currentEditor?.setTmuxPaneFocused(nextFocused);
-		} catch {
-			// Ignore transient read errors.
-		}
-	}
-
-	function tmuxHookCommand(value: "0" | "1"): string {
-		return `run-shell -b \"printf %s ${value} > ${shellQuote(TMUX_STATE_FILE!)}\"`;  
-	}
-
-	async function installTmuxHooks(): Promise<void> {
-		if (!TMUX_PANE || !TMUX_STATE_FILE || tmuxHooksInstalled) return;
-		await mkdir(TMUX_STATE_DIR, { recursive: true });
-		await writeFile(TMUX_STATE_FILE, isTmuxPaneFocused ? "1" : "0");
-		await runTmux(["set-hook", "-p", "-t", TMUX_PANE, `pane-focus-in[${TMUX_HOOK_ID}]`, tmuxHookCommand("1")]);
-		await runTmux(["set-hook", "-p", "-t", TMUX_PANE, `pane-focus-out[${TMUX_HOOK_ID}]`, tmuxHookCommand("0")]);
-		tmuxHooksInstalled = true;
-	}
-
-	async function uninstallTmuxHooks(): Promise<void> {
-		if (!TMUX_PANE || !tmuxHooksInstalled) return;
-		await Promise.allSettled([
-			runTmux(["set-hook", "-up", "-t", TMUX_PANE, `pane-focus-in[${TMUX_HOOK_ID}]`]),
-			runTmux(["set-hook", "-up", "-t", TMUX_PANE, `pane-focus-out[${TMUX_HOOK_ID}]`]),
-		]);
-		tmuxHooksInstalled = false;
-	}
-
-	async function startTmuxWatching(): Promise<void> {
-		if (!TMUX_STATE_FILE || tmuxStateWatcher) return;
-		tmuxStateWatcher = watch(TMUX_STATE_FILE, { persistent: false }, () => {
-			void applyTmuxState();
-		});
-		tmuxStateWatcher.on("error", () => {
-			tmuxStateWatcher?.close();
-			tmuxStateWatcher = undefined;
-		});
-	}
-
-	async function stopTmuxWatching(): Promise<void> {
-		tmuxStateWatcher?.close();
-		tmuxStateWatcher = undefined;
-		if (!TMUX_STATE_FILE) return;
-		await rm(TMUX_STATE_FILE, { force: true });
-	}
-
-	async function startTmuxMonitoring(): Promise<void> {
-		if (!TMUX_PANE || !TMUX_STATE_FILE) return;
-		await installTmuxHooks();
-		await startTmuxWatching();
-		await applyTmuxState();
-	}
-
-	async function stopTmuxMonitoring(): Promise<void> {
-		await uninstallTmuxHooks();
-		await stopTmuxWatching();
-	}
+	const fffHandle = createWorkspaceFffHandle();
 
 	const resetSessionState = (currentName: string | null) => {
 		lastAutoSetName = null;
@@ -327,6 +265,18 @@ export default function (pi: ExtensionAPI) {
 		const focusFsm = getFocusFSM();
 		if (focusFsm) {
 			unsubscribeFocus = focusFsm.on(() => activeTui?.requestRender());
+		}
+
+		unsubscribeTerminalFocus?.();
+		unsubscribeTerminalFocus = null;
+		const termFocus = getTerminalFocus();
+		if (termFocus) {
+			isTmuxPaneFocused = termFocus.focused;
+			unsubscribeTerminalFocus = termFocus.on?.((focused) => {
+				if (focused === isTmuxPaneFocused) return;
+				isTmuxPaneFocused = focused;
+				currentEditor?.setTmuxPaneFocused(focused);
+			}) ?? null;
 		}
 
 		class SessionNameBorderEditor extends CustomEditor {
@@ -360,6 +310,27 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 
+			// Base Editor selects the first item whose `value` starts with `prefix`.
+			// For `@` paths (`@in`, `@cl`), `value` is `@relative/path`, so that
+			// jumps past nested or uppercase #1 FFF matches to whatever root-level
+			// file happens to share the prefix. Trust our provider's ranking unless
+			// there is an exact full-path match.
+			getBestAutocompleteMatchIndex(items: AutocompleteItem[], prefix: string): number {
+				if (prefix.startsWith("@")) {
+					if (prefix.length <= 1) return -1;
+					return items.findIndex((item) => item.value === prefix);
+				}
+				const superFn = (
+					CustomEditor.prototype as unknown as {
+						getBestAutocompleteMatchIndex?: (
+							items: AutocompleteItem[],
+							prefix: string,
+						) => number;
+					}
+				).getBestAutocompleteMatchIndex;
+				return typeof superFn === "function" ? superFn.call(this, items, prefix) : -1;
+			}
+
 			insertCharacter(char: string, skipUndoCoalescing?: boolean): void {
 				super.insertCharacter(char, skipUndoCoalescing);
 				if (!this.isShowingAutocomplete() && char === ":") {
@@ -367,7 +338,12 @@ export default function (pi: ExtensionAPI) {
 					const line = this.getLines()[cursor.line] ?? "";
 					const textBeforeCursor = line.slice(0, cursor.col);
 					if (this.isInSlashCommandContext(textBeforeCursor)) {
-						(this as unknown as { tryTriggerAutocomplete(): void }).tryTriggerAutocomplete();
+						const trigger = (
+							this as unknown as { tryTriggerAutocomplete?: () => void }
+						).tryTriggerAutocomplete;
+						if (typeof trigger === "function") {
+							trigger.call(this);
+						}
 					}
 				}
 			}
@@ -375,8 +351,13 @@ export default function (pi: ExtensionAPI) {
 			handleTabCompletion(): void {
 				const cursor = this.getCursor();
 				if (extractMidPromptSlashPrefix(this.getLines(), cursor.line, cursor.col) !== null) {
-					(this as unknown as { handleSlashCommandCompletion(): void }).handleSlashCommandCompletion();
-					return;
+					const handleSlash = (
+						this as unknown as { handleSlashCommandCompletion?: () => void }
+					).handleSlashCommandCompletion;
+					if (typeof handleSlash === "function") {
+						handleSlash.call(this);
+						return;
+					}
 				}
 				super.handleTabCompletion();
 			}
@@ -448,17 +429,20 @@ export default function (pi: ExtensionAPI) {
 		);
 
 		if (typeof ctx.ui.addAutocompleteProvider === "function") {
-			ctx.ui.addAutocompleteProvider((current) =>
-				createInlineSkillAutocompleteProvider(current, () => {
+			if (ctx.hasUI) {
+				// Warm the path-only FFF index in the background without blocking startup.
+				void fffHandle.getFinder(ctx.cwd).catch(() => {});
+			}
+			ctx.ui.addAutocompleteProvider((current) => {
+				const withSkills = createInlineSkillAutocompleteProvider(current, () => {
 					if (pi.getSettings().enableSkillCommands === false) return [];
 					return pi.getCommands().filter((cmd) => cmd.source === "skill");
-				}),
-			);
-		}
-
-		// Start tmux pane focus monitoring.
-		if (TMUX_PANE) {
-			void startTmuxMonitoring();
+				});
+				return createAtPathAutocompleteProvider(withSkills, {
+					cwd: ctx.cwd,
+					getFinder: (dir) => fffHandle.getFinder(dir),
+				});
+			});
 		}
 	});
 
@@ -476,12 +460,14 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", () => {
 		activeTui = undefined;
 		currentEditor = null;
 		unsubscribeFocus?.();
 		unsubscribeFocus = null;
-		await stopTmuxMonitoring();
+		unsubscribeTerminalFocus?.();
+		unsubscribeTerminalFocus = null;
+		fffHandle.dispose();
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {

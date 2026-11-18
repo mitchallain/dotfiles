@@ -1,5 +1,11 @@
-local ft = require('Comment.ft')
-local calculate = ft.calculate
+local ok_comment, comment = pcall(require, 'Comment')
+local ok_ft, ft = pcall(require, 'Comment.ft')
+if not ok_comment or not ok_ft then
+  return
+end
+
+ft._mallain_orig_calculate = ft._mallain_orig_calculate or ft.calculate
+local calculate = ft._mallain_orig_calculate
 
 -- Neovim 0.12 returns nil for a missing Tree-sitter parser rather than throwing.
 -- Comment.nvim only checks pcall's success flag, then tries to use that nil tree.
@@ -12,4 +18,4 @@ ft.calculate = function(ctx)
   return calculate(ctx)
 end
 
-require('Comment').setup()
+comment.setup()

@@ -34,6 +34,8 @@ Close to Claude Code's behavior:
 | Recursion | Expanded recursively |
 | Cycles | Detected; the offending reference is left literal |
 | Depth limit | 5 |
+| Project trust | Untrusted projects only expand `@imports` inside user-global `~/.pi/` and `~/.claude/` blocks (`<addendum>` and user `<project_instructions>`) |
+| Secret denylist | Paths targeting `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker/config.json`, `.env*`, private keys, etc. (including via symlinks) are left literal |
 | Caching | Files are re-read only when their `mtime` changes |
 
 ## Files

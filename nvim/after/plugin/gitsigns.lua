@@ -1,4 +1,9 @@
-require("gitsigns").setup({
+local ok, gitsigns_mod = pcall(require, "gitsigns")
+if not ok then
+    return
+end
+
+gitsigns_mod.setup({
 
     on_attach = function(bufnr)
         local gitsigns = require("gitsigns")
@@ -60,7 +65,7 @@ require("gitsigns").setup({
 
         -- Toggles
         map("n", "<leader>tb", gitsigns.toggle_current_line_blame)
-        map("n", "<leader>tw", gitsigns.toggle_word_diff)
+        map("n", "<leader>td", gitsigns.toggle_word_diff)
 
         -- Text object
         map({ "o", "x" }, "ih", gitsigns.select_hunk)

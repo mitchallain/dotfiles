@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseDocument } from "yaml";
-import { repairSkillContent, scanFrontmatter } from "./normalize.ts";
+import { ensureCacheRoot, repairSkillContent, scanFrontmatter } from "./normalize.ts";
 import type { PluginSkillSource } from "./plugins.ts";
 
 export interface MirroredPluginSkills {
@@ -86,13 +86,14 @@ export function mirrorPluginSkills(sources: PluginSkillSource[], cacheRoot: stri
 			catch { result.diagnostics.push(`Cannot scan plugin skills: ${source.pluginId}`); }
 		}
 		if (!edited.size) continue;
+		const resolvedCacheRoot = ensureCacheRoot(cacheRoot);
 		const hash = createHash("sha256").update(root).digest("hex").slice(0, 16);
-		const mirror = path.join(cacheRoot, "plugins", hash);
+		const mirror = path.join(resolvedCacheRoot, "plugins", hash);
 		fs.rmSync(mirror, { recursive: true, force: true });
 		// Rebuild only ancestors of SKILL.md files. Symlink the rest of the plugin,
 		// so ../references and ../../scripts retain their original layout.
 		function copy(dir: string, target: string): void {
-			fs.mkdirSync(target, { recursive: true });
+			fs.mkdirSync(target, { recursive: true, mode: 0o700 });
 			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
 				const source = path.join(dir, entry.name);
 				const dest = path.join(target, entry.name);

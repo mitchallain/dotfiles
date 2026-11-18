@@ -6,7 +6,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StdinBuffer } from "@earendil-works/pi-tui";
 import { notify, tmuxLocation, writePassthrough } from "./focus/notifications.ts";
-import { FocusController, FocusFSM } from "./focus/state.ts";
+import { FocusController, FocusFSM, type FocusTarget } from "./focus/state.ts";
 export type { FocusState } from "./focus/state.ts";
 
 // jiti reloads extension modules independently. Keep only the shared state global;
@@ -15,7 +15,12 @@ const globals = globalThis as Record<symbol, unknown>;
 const FSM_KEY = Symbol.for("pi-focus/fsm");
 export const fsm = (globals[FSM_KEY] ??= new FocusFSM()) as FocusFSM;
 const TERMINAL_KEY = Symbol.for("pi-focus/terminal");
-const terminal = (globals[TERMINAL_KEY] ??= { focused: true, reporting: false }) as { focused: boolean; reporting: boolean };
+const terminal = (globals[TERMINAL_KEY] ??= { focused: true, reporting: false }) as FocusTarget & { reporting: boolean };
+terminal.listeners ??= new Set();
+terminal.on ??= (listener: (focused: boolean) => void) => {
+	terminal.listeners!.add(listener);
+	return () => { terminal.listeners!.delete(listener); };
+};
 
 function installExitCleanup(): void {
 	const key = Symbol.for("pi-focus/global-cleanup");

@@ -1,4 +1,7 @@
-require("trouble").setup()
+local ok_trouble, trouble = pcall(require, "trouble")
+if ok_trouble then
+    trouble.setup()
+end
 
 -- Inserted from https://github.com/neovim/nvim-lspconfig#suggested-configuration
 -- Mappings.
@@ -19,15 +22,16 @@ local has_words_before = function()
     return col ~= 0 and vim.api.nvim_buf_get_lines(0, line - 1, line, true)[1]:sub(col, col):match("%s") == nil
 end
 
--- luasnip setup
-local luasnip = require("luasnip")
-
--- nvim-cmp setup with lspkind
+-- luasnip + nvim-cmp setup with lspkind
 -- https://github.com/hrsh7th/nvim-cmp
-local lspkind = require("lspkind")
-lspkind.init()
+local ok_luasnip, luasnip = pcall(require, "luasnip")
+local ok_lspkind, lspkind = pcall(require, "lspkind")
+local ok_cmp, cmp = pcall(require, "cmp")
+if ok_lspkind then
+    lspkind.init()
+end
 
-local cmp = require("cmp")
+if ok_cmp and ok_luasnip and ok_lspkind then
 cmp.setup({
     snippet = {
         expand = function(args)
@@ -81,7 +85,6 @@ cmp.setup({
     sources = {
         -- note that order here dictates priority
         { name = "nvim_lua" },
-        { name = "isort" },
         { name = "nvim_lsp" },
         { name = "path" },
         { name = "luasnip" },
@@ -108,6 +111,7 @@ cmp.setup({
         ghost_text = true,
     },
 })
+end
 
 -- Use buffer source for `/` (if you enabled `native_menu`, this won't work anymore).
 -- cmp.setup.cmdline('/', {
@@ -130,7 +134,9 @@ cmp.setup({
 -- Setup LSP capabilities for nvim-cmp integration
 -- default_capabilities() extends vim.lsp.protocol.make_client_capabilities()
 -- with completion capabilities that nvim-cmp can use
-local capabilities = require("cmp_nvim_lsp").default_capabilities()
+local ok_cmp_lsp, cmp_nvim_lsp = pcall(require, "cmp_nvim_lsp")
+local capabilities = ok_cmp_lsp and cmp_nvim_lsp.default_capabilities()
+    or vim.lsp.protocol.make_client_capabilities()
 
 -- Set position encoding to utf-16 to prevent "multiple different offset_encodings" warnings
 -- none-ls (null-ls fork) requires utf-16 and doesn't support utf-8
@@ -240,7 +246,7 @@ vim.lsp.config.lua_ls = {
             },
             workspace = {
                 -- Make the server aware of Neovim runtime files
-                library = vim.api.nvim_get_runtime_file("", true),
+                library = { vim.env.VIMRUNTIME },
                 checkThirdParty = false,
             },
             -- Do not send telemetry data containing a randomized but unique identifier
@@ -374,8 +380,8 @@ vim.api.nvim_create_autocmd('LspAttach', {
 
 -- none-ls: Community fork of null-ls with nvim 0.11+ support
 -- none-ls provides "null-ls" module for backward compatibility
-local null_ls = require("null-ls")
-
+local ok_null_ls, null_ls = pcall(require, "null-ls")
+if ok_null_ls then
 null_ls.setup({
     sources = {
         -- use clangd over clang_format
@@ -423,6 +429,7 @@ null_ls.setup({
     -- log_level = "info",
     -- log_level = "debug",
 })
+end
 
 local format_diagnostic = function(diagnostic)
     return string.format("%s (%s)", diagnostic.message, diagnostic.code)
@@ -450,9 +457,12 @@ vim.diagnostic.config(diagnostic_opts)
 -- Plugin that allows toggling diagnostics on/off with keymaps
 -- Uses the same diagnostic_opts to ensure toggling restores the correct display settings
 -- start_on currently does not work
-require("toggle_lsp_diagnostics").init(vim.tbl_extend('force', diagnostic_opts, {
-    start_on = true,
-}))
+local ok_toggle_diag, toggle_lsp_diag = pcall(require, "toggle_lsp_diagnostics")
+if ok_toggle_diag then
+    toggle_lsp_diag.init(vim.tbl_extend('force', diagnostic_opts, {
+        start_on = true,
+    }))
+end
 
 vim.keymap.set("n", "<leader>dd", "<Plug>(toggle-lsp-diag)")
 vim.keymap.set("n", "<leader>dT", "<Plug>(toggle-lsp-diag-vtext)")

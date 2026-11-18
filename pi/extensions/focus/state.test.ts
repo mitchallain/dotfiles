@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { FocusController, FocusFSM } from "./state.ts";
-import { completionNotification, notificationRoute, singleLine } from "./notifications.ts";
+import { completionNotification, execBackground, jumpToTmuxPane, notificationRoute, singleLine } from "./notifications.ts";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const branch = (text = "Done\nMore details", stopReason = "stop") => [
@@ -124,3 +125,68 @@ test("terminal-aware routing preserves remote client notifications", () => {
 	assert.equal(notificationRoute({ SSH_CONNECTION: "x", WT_SESSION: "1" }, "linux"), "osc777");
 	assert.equal(notificationRoute({ ET_VERSION: "1" }, "linux"), "osc777");
 });
+
+test("FocusController notifies terminal focus listeners on transition only", async () => {
+	const f = fixture(true);
+	const events: boolean[] = [];
+	const listeners = new Set<(focused: boolean) => void>();
+	(f.focus as any).listeners = listeners;
+	listeners.add(val => events.push(val));
+	await f.controller.setFocused(true); // no change
+	await f.controller.setFocused(false);
+	await f.controller.setFocused(false); // no change
+	await f.controller.setFocused(true);
+	assert.deepEqual(events, [false, true]);
+});
+
+test("jumpToTmuxPane validates pane IDs and falls back to cross-session tmux commands", () => {
+	const calls: Array<{ cmd: string; args: string[]; timeoutMs: number }> = [];
+	jumpToTmuxPane("invalid", (cmd, args, timeoutMs) => {
+		calls.push({ cmd, args, timeoutMs });
+	});
+	assert.equal(calls.length, 0);
+
+	// When agent-queue succeeds, tmux fallback is not invoked.
+	jumpToTmuxPane("%42", (cmd, args, timeoutMs, cb) => {
+		calls.push({ cmd, args, timeoutMs });
+		cb?.(null, "", "");
+	});
+	assert.deepEqual(calls, [{ cmd: "agent-queue", args: ["jump", "--pane", "%42", "--visit"], timeoutMs: 3000 }]);
+
+	// When agent-queue fails, tmux fallback selects window/pane and switches client across sessions.
+	calls.length = 0;
+	jumpToTmuxPane("%42", (cmd, args, timeoutMs, cb) => {
+		calls.push({ cmd, args, timeoutMs });
+		if (cmd === "agent-queue") cb?.(new Error("ENOENT"), "", "");
+	});
+	assert.deepEqual(calls, [
+		{ cmd: "agent-queue", args: ["jump", "--pane", "%42", "--visit"], timeoutMs: 3000 },
+		{
+			cmd: "tmux",
+			args: ["select-window", "-t", "%42", ";", "select-pane", "-t", "%42", ";", "switch-client", "-t", "%42"],
+			timeoutMs: 2000,
+		},
+	]);
+});
+
+test("execBackground delivers stdout while active and does not block process exit", async () => {
+	const got = await new Promise<string>((resolve) => {
+		const keepAlive = setTimeout(() => resolve("timeout"), 1000);
+		execBackground("sh", ["-c", "printf default"], 0, (_err, stdout) => {
+			clearTimeout(keepAlive);
+			resolve(stdout);
+		});
+	});
+	assert.equal(got, "default");
+
+	const notificationsUrl = new URL("./notifications.ts", import.meta.url).href;
+	const t0 = Date.now();
+	execFileSync(process.execPath, [
+		"--input-type=module",
+		"-e",
+		`import { execBackground } from ${JSON.stringify(notificationsUrl)}; execBackground("sleep", ["5"], 3000); execBackground("sleep", ["5"], 0);`,
+	]);
+	const elapsedMs = Date.now() - t0;
+	assert.ok(elapsedMs < 1500, `expected immediate exit without waiting on unref'd child/timer (took ${elapsedMs}ms)`);
+});
+

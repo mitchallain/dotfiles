@@ -1,5 +1,10 @@
+If:
+  PathMatch: .*\.h$
 CompileFlags:
-  # Add: [-xc++, -std=c++20]
-  Add: [-xc++, -Wall]             # treat all files as C++, enable more warnings
-  Remove: [-W*]                     # strip all other warning-related flags
-  # CompilationDatabase: build/       # Search build/ directory for compile_commands.json
+  Add: [-xc++]                    # treat ambiguous .h headers as C++
+
+---
+CompileFlags:
+  Add: [-Wall]                    # enable common warnings
+  Remove: [-W*]                   # strip noisy compiler warning flags
+  # CompilationDatabase: build/   # Search build/ directory for compile_commands.json

@@ -1,15 +1,17 @@
 # https://blog.victormendonca.com/2018/05/14/creating-a-simple-systemd-user-service/
+# Note: systemd --user cannot depend on system units like nix-daemon.service directly;
+# nix-daemon.socket (sockets.target -> basic.target) is already up before user@.service.
 [Unit]
 Description=A debuginfod implementation that fetches debuginfo and sources from nix binary caches
-After=nix-daemon.service
-Wants=nix-daemon.service
+ConditionPathExists=/nix/var/nix/daemon-socket/socket
 
 [Service]
 Type=simple
 StandardOutput=journal
-Environment="PATH=%h/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=%h/.nix-profile/bin/nixseparatedebuginfod
+Environment="PATH=%h/.nix-profile/bin:%h/.local/state/nix/profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/env nixseparatedebuginfod
+Restart=on-failure
+RestartSec=5s
 
 [Install]
 WantedBy=default.target
-

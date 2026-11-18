@@ -197,7 +197,7 @@ function ensureFreshDir(dir: string): void {
 	} catch {
 		// Best effort.
 	}
-	fs.mkdirSync(dir, { recursive: true });
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
 function symlinkAbs(target: string, link: string): void {
@@ -210,15 +210,53 @@ function symlinkAbs(target: string, link: string): void {
 	}
 }
 
+const EXIT_CLEANUP_KEY = Symbol.for("pi-claude-skills/exit-cleanup");
+
 /**
- * Default cache root for mirrors. Scoped by pid so concurrent pi
- * processes (e.g. multiple worktrees) don't stomp on each other. Each
- * `resources_discover` call wipes and rebuilds the relevant subtrees,
- * so leftover dirs from crashed pis are bounded and cleared on next
- * reboot via the OS's tmp cleanup.
+ * Default cache root for mirrors. Scoped by pid (`0o700`) so concurrent pi
+ * processes don't stomp on each other, and removed on normal process exit.
  */
 export function defaultCacheRoot(): string {
 	return path.join(tmpdir(), `pi-claude-skills-${process.pid}`);
+}
+
+/** Remove the current process's default cache root. */
+export function cleanupDefaultCacheRoot(): void {
+	try {
+		fs.rmSync(defaultCacheRoot(), { recursive: true, force: true });
+	} catch {
+		// Best effort on exit.
+	}
+}
+
+function installExitCleanup(): void {
+	const g = globalThis as Record<symbol, unknown>;
+	if (g[EXIT_CLEANUP_KEY]) return;
+	g[EXIT_CLEANUP_KEY] = true;
+	process.on("exit", cleanupDefaultCacheRoot);
+}
+
+/**
+ * Ensure `cacheRoot` exists as a private (`0o700`), user-owned real directory,
+ * and register process-exit cleanup when using `defaultCacheRoot()`.
+ */
+export function ensureCacheRoot(cacheRoot: string = defaultCacheRoot()): string {
+	const resolved = path.resolve(cacheRoot);
+	fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+	const stat = fs.lstatSync(resolved);
+	if (stat.isSymbolicLink() || !stat.isDirectory()) {
+		throw new Error(`Claude skills cache root is not a real directory: ${resolved}`);
+	}
+	if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+		throw new Error(`Claude skills cache root is not owned by current user: ${resolved}`);
+	}
+	if ((stat.mode & 0o777) !== 0o700) {
+		fs.chmodSync(resolved, 0o700);
+	}
+	if (resolved === path.resolve(defaultCacheRoot())) {
+		installExitCleanup();
+	}
+	return resolved;
 }
 
 // ---------- Main entry ----------
@@ -233,8 +271,9 @@ export function normalizeSkillsDir(
 	source: string,
 	cacheRoot: string = defaultCacheRoot(),
 ): NormalizedDir {
+	const root = ensureCacheRoot(cacheRoot);
 	const hash = crypto.createHash("sha1").update(source).digest("hex").slice(0, 16);
-	const mirror = path.join(cacheRoot, hash, "skills");
+	const mirror = path.join(root, hash, "skills");
 	ensureFreshDir(mirror);
 
 	let cleanCount = 0;
@@ -278,8 +317,8 @@ export function normalizeSkillsDir(
 		// of the skill so relative paths inside it still resolve.
 		const fixed = repairSkillContent(content);
 		const subMirror = path.join(mirror, skill.name);
-		fs.mkdirSync(subMirror, { recursive: true });
-		fs.writeFileSync(path.join(subMirror, "SKILL.md"), fixed);
+		fs.mkdirSync(subMirror, { recursive: true, mode: 0o700 });
+		fs.writeFileSync(path.join(subMirror, "SKILL.md"), fixed, { mode: 0o600 });
 
 		let entries: fs.Dirent[] = [];
 		try {

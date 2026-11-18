@@ -9,7 +9,7 @@ if !exists("g:vimux_pyutils_use_tslime")
   let g:vimux_pyutils_use_tslime=0
 endif
 
-python << endpython
+python3 << endpython
 import re
 
 # http://stackoverflow.com/questions/2695443/can-you-access-registers-from-python-functions-in-vim
@@ -65,7 +65,7 @@ def run_tmux_python_chunk():
   # Shift the whole text by nindent spaces (so the first line has 0 indent)
   lines = vim.current.buffer[r.start:r.end+1]
   if nindent > 0:
-    pat = '\s'*nindent
+    pat = r'\s'*nindent
     lines = [re.sub('^%s'%pat, '', l) for l in lines]
 
   # Add empty newline at the end
@@ -103,7 +103,7 @@ def run_tmux_python_cell(restore_cursor=False):
     (row, col) = vim.current.window.cursor
 
   # Run chunk on cell range
-  vim.command(':?##?;/##/ :python run_tmux_python_chunk()')
+  vim.command(':?##?;/##/ :python3 run_tmux_python_chunk()')
 
   if restore_cursor:
     # Restore cursor position
@@ -116,7 +116,7 @@ endpython
 " noremap <silent> <C-b> :python run_tmux_python_cell(False)<CR>
 " noremap <silent> <C-g> :python run_tmux_python_cell(True)<CR>
 
-vmap <silent> <leader>vpy :python run_tmux_python_chunk()<CR>
-nnoremap <silent> <leader>vpy V:python run_tmux_python_chunk()<CR>
+vmap <silent> <leader>vpy :python3 run_tmux_python_chunk()<CR>
+nnoremap <silent> <leader>vpy V:python3 run_tmux_python_chunk()<CR>
 " noremap <silent> <C-b> :python run_tmux_python_cell(False)<CR>
 " noremap <silent> <C-g> :python run_tmux_python_cell(True)<CR>

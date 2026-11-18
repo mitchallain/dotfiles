@@ -11,14 +11,17 @@
  * skip list, dedup, user-home gating) against fixtures in
  * `./test-fixtures/`. Runs without pi or any of its deps.
  */
+import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
-import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-import {
+import claudeSkillsExtension, {
 	NESTED_DEPTH,
 	NESTED_SKIP,
+	clearSkillsCache,
+	collectProjectDirs,
 	countSkills,
 	discoverSkillsDirs,
 	findGitRoot,
@@ -26,7 +29,14 @@ import {
 	walkAncestors,
 	walkNested,
 } from "./index.ts";
-import { normalizeSkillsDir, repairSkillContent, scanFrontmatter } from "./normalize.ts";
+import {
+	cleanupDefaultCacheRoot,
+	defaultCacheRoot,
+	ensureCacheRoot,
+	normalizeSkillsDir,
+	repairSkillContent,
+	scanFrontmatter,
+} from "./normalize.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = resolve(here, "test-fixtures");
@@ -101,6 +111,11 @@ console.log("\nwalkAncestors:");
 	// Stop directly at inner — only checks inner itself. inner has no .claude/skills.
 	const ancestors = walkAncestors(inner, inner);
 	check(ancestors.length === 0, "stop=cwd with no skills here returns 0");
+}
+{
+	// stop=null (not in a git repo) — checks cwd only and never climbs to parent dirs.
+	const ancestors = walkAncestors(inner, null);
+	check(ancestors.length === 0, "stop=null from sub-cwd does not climb to parent .claude/skills");
 }
 
 // ---------------- walkNested ----------------
@@ -223,6 +238,85 @@ console.log("\nnested-walk gating (no repo):");
 		origins.includes("cwd"),
 		"cwd-origin entry still found via ancestor walk when not in a repo",
 	);
+}
+
+console.log("\noutside-repo /tmp/scratch boundary (no walk to /tmp or /):");
+{
+	const tmpParent = resolve(tmpdir(), `claude-skills-tmp-boundary-${process.pid}`);
+	const scratch = resolve(tmpParent, "scratch");
+	rmSync(tmpParent, { recursive: true, force: true });
+	try {
+		// Parent (/tmp/...) has rogue .claude/skills and .claude/settings.local.json;
+		// scratch has no .git.
+		mkdirSync(resolve(tmpParent, ".claude", "skills", "rogue"), { recursive: true });
+		writeFileSync(
+			resolve(tmpParent, ".claude", "skills", "rogue", "SKILL.md"),
+			"---\nname: rogue\ndescription: should not be loaded\n---\nrogue\n",
+		);
+		writeFileSync(
+			resolve(tmpParent, ".claude", "settings.local.json"),
+			JSON.stringify({ enabledPlugins: { "rogue@mkt": true } }),
+		);
+		mkdirSync(scratch, { recursive: true });
+
+		check(findGitRoot(scratch) === null, "/tmp scratch is outside any git repo");
+		const foundEmpty = discoverSkillsDirs({ cwd: scratch, homeDir });
+		check(foundEmpty.length === 0, "does not climb into /tmp parent .claude/skills when outside a repo");
+
+		const dirsOutsideRepo = collectProjectDirs(scratch, { homeDir });
+		check(
+			JSON.stringify(dirsOutsideRepo) === JSON.stringify([scratch]),
+			`collectProjectDirs stops at cwd outside a repo (got ${JSON.stringify(dirsOutsideRepo)})`,
+		);
+		check(
+			JSON.stringify(collectProjectDirs(homeDir, { homeDir, findRoot: () => null })) === "[]",
+			"collectProjectDirs excludes homeDir itself",
+		);
+		check(
+			JSON.stringify(collectProjectDirs(inner, { homeDir, findRoot })) ===
+				JSON.stringify([projectRoot, resolve(projectRoot, "src"), inner]),
+			"collectProjectDirs returns outermost-to-cwd inside a repo",
+		);
+
+		// End-to-end resources_discover on /tmp/.../scratch ignores parent skills,
+		// while still picking up scratch's own .claude/skills if present.
+		const prevPlugins = process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS;
+		process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS = "0";
+		clearSkillsCache();
+		try {
+			let handler: any;
+			claudeSkillsExtension({
+				on(event: string, fn: any) {
+					if (event === "resources_discover") handler = fn;
+				},
+			} as any);
+			const ctx = { isProjectTrusted: () => true, hasUI: false, ui: { notify() {} } };
+
+			const resEmpty = await handler({ cwd: scratch, reason: "startup" }, ctx);
+			check(
+				resEmpty.skillPaths.length === 0,
+				"resources_discover from /tmp/scratch ignores parent .claude/skills",
+			);
+
+			mkdirSync(resolve(scratch, ".claude", "skills", "local"), { recursive: true });
+			writeFileSync(
+				resolve(scratch, ".claude", "skills", "local", "SKILL.md"),
+				"---\nname: local\ndescription: local scratch skill\n---\nlocal\n",
+			);
+			const resLocal = await handler({ cwd: scratch, reason: "reload" }, ctx);
+			check(
+				resLocal.skillPaths.length === 1,
+				"resources_discover from /tmp/scratch still loads cwd's own .claude/skills",
+			);
+			for (const p of resLocal.skillPaths) rmSync(p, { recursive: true, force: true });
+		} finally {
+			clearSkillsCache();
+			if (prevPlugins === undefined) delete process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS;
+			else process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS = prevPlugins;
+		}
+	} finally {
+		rmSync(tmpParent, { recursive: true, force: true });
+	}
 }
 
 console.log("\nnested-walk gating (forceNested overrides no-repo):");
@@ -393,6 +487,10 @@ console.log("\nnormalizeSkillsDir:");
 	rmSync(cacheRoot, { recursive: true, force: true });
 
 	const result = normalizeSkillsDir(source, cacheRoot);
+	check(
+		(lstatSync(cacheRoot).mode & 0o777) === 0o700,
+		`cacheRoot created with 0o700 permissions (got 0o${(lstatSync(cacheRoot).mode & 0o777).toString(8)})`,
+	);
 	check(result.cleanCount === 1, `clean skills mirrored (got ${result.cleanCount})`);
 	check(result.repairedCount === 1, `repaired skills (got ${result.repairedCount})`);
 	check(
@@ -419,6 +517,10 @@ console.log("\nnormalizeSkillsDir:");
 	check(
 		lstatSync(fixedSkillMd).isFile() && !lstatSync(fixedSkillMd).isSymbolicLink(),
 		"repaired skill: SKILL.md is a real (rewritten) file",
+	);
+	check(
+		(lstatSync(fixedSkillMd).mode & 0o777) === 0o600,
+		`repaired skill: SKILL.md has 0o600 permissions (got 0o${(lstatSync(fixedSkillMd).mode & 0o777).toString(8)})`,
 	);
 	const fixedContent = readFileSync(fixedSkillMd, "utf-8");
 	check(
@@ -474,6 +576,119 @@ console.log("\nnormalizeSkillsDir is idempotent across calls:");
 		"unrepairable count is stable across calls",
 	);
 	rmSync(cacheRoot, { recursive: true, force: true });
+}
+
+console.log("\ncacheRoot permissions hardening and exit cleanup:");
+{
+	const permissiveDir = resolve(tmpdir(), `claude-skills-test-perm-${process.pid}`);
+	const symlinkDir = resolve(tmpdir(), `claude-skills-test-link-${process.pid}`);
+	rmSync(permissiveDir, { recursive: true, force: true });
+	rmSync(symlinkDir, { force: true });
+	try {
+		mkdirSync(permissiveDir, { mode: 0o755 });
+		ensureCacheRoot(permissiveDir);
+		check(
+			(lstatSync(permissiveDir).mode & 0o777) === 0o700,
+			"ensureCacheRoot tightens pre-existing 0o755 directory to 0o700",
+		);
+
+		symlinkSync(permissiveDir, symlinkDir);
+		let threw = false;
+		try {
+			ensureCacheRoot(symlinkDir);
+		} catch {
+			threw = true;
+		}
+		check(threw, "ensureCacheRoot rejects symlinked cacheRoot");
+
+		// Verify a child process cleans up its /tmp/pi-claude-skills-<childPid> on exit.
+		const normalizeUrl = new URL("./normalize.ts", import.meta.url).href;
+		const childRoot = execFileSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`import { ensureCacheRoot } from ${JSON.stringify(normalizeUrl)}; process.stdout.write(ensureCacheRoot());`,
+			],
+			{ encoding: "utf8" },
+		).trim();
+		check(childRoot.length > 0 && !existsSync(childRoot), "child process cleans up defaultCacheRoot on exit");
+
+		ensureCacheRoot(defaultCacheRoot());
+		check(existsSync(defaultCacheRoot()), "defaultCacheRoot exists after ensureCacheRoot()");
+		cleanupDefaultCacheRoot();
+		check(!existsSync(defaultCacheRoot()), "cleanupDefaultCacheRoot removes defaultCacheRoot");
+	} finally {
+		rmSync(symlinkDir, { force: true });
+		rmSync(permissiveDir, { recursive: true, force: true });
+	}
+}
+
+console.log("\nresources_discover caching across newSession() and reload:");
+{
+	const prevPlugins = process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS;
+	const prevDepth = process.env.CLAUDE_SKILLS_NESTED_DEPTH;
+	process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS = "0";
+	process.env.CLAUDE_SKILLS_NESTED_DEPTH = "0";
+	clearSkillsCache();
+
+	try {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const makeHandler = () => {
+			let handler: any;
+			claudeSkillsExtension({
+				on(event: string, fn: any) {
+					if (event === "resources_discover") handler = fn;
+				},
+			} as any);
+			return handler;
+		};
+		const ctx = {
+			isProjectTrusted: () => true,
+			hasUI: true,
+			ui: {
+				notify(msg: string, level: string) {
+					notifications.push({ msg, level });
+				},
+			},
+		};
+
+		// First startup populates cache and emits notification.
+		const h1 = makeHandler();
+		const res1 = await h1({ cwd: projectRoot, reason: "startup" }, ctx);
+		check(res1.skillPaths.length === 1, `initial startup returns 1 skillPath (got ${res1.skillPaths.length})`);
+		check(notifications.length === 1, `initial startup emits 1 notification (got ${notifications.length})`);
+
+		// Second startup on a fresh extension instance (simulating /clear -> newSession) hits cache and does not re-notify.
+		const h2 = makeHandler();
+		const res2 = await h2({ cwd: projectRoot, reason: "startup" }, ctx);
+		check(
+			JSON.stringify(res2.skillPaths) === JSON.stringify(res1.skillPaths),
+			"second startup returns cached skillPaths",
+		);
+		check(notifications.length === 1, "second startup skips duplicate startup notification");
+
+		// Deleting the mirrored path invalidates the cache on startup and rebuilds it.
+		rmSync(res1.skillPaths[0], { recursive: true, force: true });
+		const h3 = makeHandler();
+		const res3 = await h3({ cwd: projectRoot, reason: "startup" }, ctx);
+		check(existsSync(res3.skillPaths[0]), "missing mirror directory is rebuilt on startup");
+		check(notifications.length === 2, "cache miss on startup emits notification again");
+
+		// reason === "reload" invalidates the cache and refreshes mirrors.
+		rmSync(res3.skillPaths[0], { recursive: true, force: true });
+		const h4 = makeHandler();
+		const res4 = await h4({ cwd: projectRoot, reason: "reload" }, ctx);
+		check(existsSync(res4.skillPaths[0]), "reload rebuilds mirror directory and refreshes cache");
+
+		clearSkillsCache();
+		rmSync(res4.skillPaths[0], { recursive: true, force: true });
+	} finally {
+		if (prevPlugins === undefined) delete process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS;
+		else process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS = prevPlugins;
+		if (prevDepth === undefined) delete process.env.CLAUDE_SKILLS_NESTED_DEPTH;
+		else process.env.CLAUDE_SKILLS_NESTED_DEPTH = prevDepth;
+	}
 }
 
 console.log(`\n${failed === 0 ? "All tests passed." : `${failed} test(s) failed.`}`);

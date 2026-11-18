@@ -30,6 +30,7 @@
  */
 
 import * as fs from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -176,7 +177,13 @@ export function discoverLocalFiles(opts: DiscoverOptions): LocalSource[] {
 export function loadLocalFile(source: LocalSource): LocalFile | null {
 	const raw = readRaw(source.sourcePath);
 	if (raw === null) return null;
-	const body = expandImports(raw).trim();
+	const body = expandImports(
+		raw,
+		new Set([path.resolve(source.sourcePath)]),
+		0,
+		homedir(),
+		path.dirname(source.sourcePath),
+	).trim();
 	if (body === "") return null;
 	return { ...source, body };
 }
@@ -202,16 +209,32 @@ export function buildLocalSection(files: LocalFile[]): string {
 
 export default function claudeLocalExtension(pi: ExtensionAPI) {
 	let sources: LocalSource[] = [];
+	let discoveredWhenTrusted = false;
 
 	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+		const trusted =
+			typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false;
+		if (!trusted) {
+			sources = [];
+			discoveredWhenTrusted = false;
+			return;
+		}
 		sources = discoverLocalFiles({ cwd: ctx.cwd });
+		discoveredWhenTrusted = true;
 		if (sources.length > 0 && ctx.hasUI) {
 			const word = sources.length === 1 ? "file" : "files";
 			ctx.ui.notify(`Loaded ${sources.length} CLAUDE.local.md ${word}`, "info");
 		}
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
+		const trusted =
+			typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false;
+		if (!trusted) return;
+		if (!discoveredWhenTrusted) {
+			sources = discoverLocalFiles({ cwd: ctx.cwd });
+			discoveredWhenTrusted = true;
+		}
 		if (sources.length === 0) return;
 		const files = sources
 			.map((s) => loadLocalFile(s))

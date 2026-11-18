@@ -1,6 +1,7 @@
 # Focus-aware completion
 
-`../focus.ts` publishes the session-name badge FSM at `Symbol.for("pi-focus/fsm")`.
+`../focus.ts` publishes the session-name badge FSM at `Symbol.for("pi-focus/fsm")`
+and the DECSET 1004 terminal focus state at `Symbol.for("pi-focus/terminal")`.
 It owns focus reporting, terminal progress, and the single completion notifier.
 This directory contains its helpers/tests, not another auto-loaded extension.
 

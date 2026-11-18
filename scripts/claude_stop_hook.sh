@@ -9,8 +9,8 @@ if ! validate_stdin_json; then
   exit 1
 fi
 
-# Initialize debug log
-debug_log="/tmp/claude_hook_stop.log"
+# Initialize debug log (only active when CLAUDE_HOOK_DEBUG=1)
+debug_log=$(get_hook_debug_log "stop")
 init_debug_log "$debug_log"
 
 # Get the path to the conversation transcript
@@ -19,12 +19,20 @@ log_debug "$debug_log" "Transcript path: $transcript_path"
 
 # Extract summary from transcript if available
 if [ -f "$transcript_path" ]; then
-  # Get the content of the very first user prompt in the session
-  # Transcripts are JSONL, find the first line with "type":"user"
-  user_line=$(grep -m 1 '"type":"user"' "$transcript_path")
-
-  # Extract the prompt content
-  summary=$(echo "$user_line" | jq -r '.message.content' 2>/dev/null | cut -c 1-100)
+  # Get the text content of the first user prompt in the session (string or block array)
+  summary=$(jq -rn '
+    first(
+      inputs
+      | select(.type == "user")
+      | .message.content
+      | if type == "string" then .
+        elif type == "array" then map(select(.type == "text") | .text) | join(" ")
+        else empty end
+      | select(length > 0)
+    )
+    | gsub("\\s+"; " ")
+    | .[0:100]
+  ' "$transcript_path" 2>/dev/null)
   log_debug "$debug_log" "Extracted summary: $summary"
 else
   log_debug "$debug_log" "Transcript file not found: $transcript_path"

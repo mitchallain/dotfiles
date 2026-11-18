@@ -24,10 +24,10 @@
  *     files on every turn.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const MAX_DEPTH = 5;
 
@@ -44,15 +44,164 @@ export function clearCache(): void {
 	fileCache.clear();
 }
 
-function expandTilde(p: string): string {
-	if (p === "~") return homedir();
-	if (p.startsWith("~/")) return resolve(homedir(), p.slice(2));
+function expandTilde(p: string, home: string = homedir()): string {
+	if (p === "~") return home;
+	if (p.startsWith("~/")) return resolve(home, p.slice(2));
 	return p;
 }
 
-function resolvePath(p: string): string {
-	const expanded = expandTilde(p);
-	return isAbsolute(expanded) ? expanded : resolve(process.cwd(), expanded);
+function resolvePath(
+	p: string,
+	baseDir: string = process.cwd(),
+	home: string = homedir(),
+): string {
+	const expanded = expandTilde(p, home);
+	return isAbsolute(expanded) ? resolve(expanded) : resolve(baseDir, expanded);
+}
+
+function isWithin(root: string, target: string): boolean {
+	const rel = relative(root, target);
+	return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+const ALLOWED_DOTENV_EXAMPLES = new Set([
+	".env.example",
+	".env.sample",
+	".env.template",
+	".env.dist",
+]);
+
+const SENSITIVE_BASENAMES = new Set([
+	".netrc",
+	".npmrc",
+	".pypirc",
+	".git-credentials",
+	".credentials.json",
+	"secrets.sh",
+	"id_rsa",
+	"id_ed25519",
+	"id_ecdsa",
+	"id_dsa",
+]);
+
+function isSinglePathSensitive(p: string, home: string): boolean {
+	const norm = resolve(p);
+	const base = basename(norm);
+
+	if (norm === "/etc/shadow" || norm === "/etc/gshadow") return true;
+	if (SENSITIVE_BASENAMES.has(base)) return true;
+	if ((base === ".env" || base.startsWith(".env.")) && !ALLOWED_DOTENV_EXAMPLES.has(base)) {
+		return true;
+	}
+	if (/\.(pem|key|p12|pfx)$/i.test(base)) return true;
+
+	if (home) {
+		const normHome = resolve(home);
+		const sensitiveHomeDirs = [
+			resolve(normHome, ".ssh"),
+			resolve(normHome, ".gnupg"),
+			resolve(normHome, ".aws"),
+			resolve(normHome, ".kube"),
+			resolve(normHome, ".config", "gh"),
+			resolve(normHome, ".config", "gcloud"),
+		];
+		for (const dir of sensitiveHomeDirs) {
+			if (isWithin(dir, norm)) return true;
+		}
+		if (norm === resolve(normHome, ".docker", "config.json")) return true;
+	}
+
+	return false;
+}
+
+/**
+ * True when `absPath` (or its symlink target) points to a credential/secret
+ * file that must never be inlined into an LLM system prompt.
+ */
+export function isSensitivePath(absPath: string, home: string = homedir()): boolean {
+	if (isSinglePathSensitive(absPath, home)) return true;
+	try {
+		const real = realpathSync(absPath);
+		if (real !== absPath && isSinglePathSensitive(real, home)) return true;
+	} catch {
+		// Non-existent path — lexical check above is sufficient.
+	}
+	return false;
+}
+
+function isUserGlobalContextPath(rawPath: string, home: string): boolean {
+	if (!home) return false;
+	const normHome = resolve(home);
+	const resolved = resolve(expandTilde(rawPath, home));
+	return (
+		isWithin(resolve(normHome, ".pi"), resolved) ||
+		isWithin(resolve(normHome, ".claude"), resolved)
+	);
+}
+
+export interface ExpandSystemPromptOptions {
+	projectTrusted: boolean;
+	home?: string;
+	cwd?: string;
+}
+
+/**
+ * Expand `@imports` in `systemPrompt` respecting Pi project trust:
+ * - When `projectTrusted` is true, expand across the prompt (still subject to
+ *   `isSensitivePath` checks inside `expandImports`).
+ * - When `projectTrusted` is false, only expand inside user-global sections
+ *   (`<addendum>` and `<project_instructions path="...">` under `~/.pi` or
+ *   `~/.claude`), leaving untrusted repo context files untouched.
+ *
+ * Relative `@./` and `@../` imports inside `<project_instructions path="...">`
+ * resolve against that context file's directory; outer sections resolve against
+ * `opts.cwd` (defaulting to `process.cwd()`).
+ */
+export function expandSystemPromptImports(
+	systemPrompt: string,
+	opts: ExpandSystemPromptOptions,
+): string {
+	if (!systemPrompt.includes("@")) return systemPrompt;
+	const home = opts.home ?? homedir();
+	const baseCwd = resolve(opts.cwd ?? process.cwd());
+	const projectInstrRe =
+		/(<project_instructions\s+path="([^"]+)">)([\s\S]*?)(<\/project_instructions>)/g;
+
+	if (opts.projectTrusted) {
+		const chunks: string[] = [];
+		let cursor = 0;
+		for (const match of systemPrompt.matchAll(projectInstrRe)) {
+			const index = match.index ?? 0;
+			if (index > cursor) {
+				chunks.push(expandImports(systemPrompt.slice(cursor, index), new Set(), 0, home, baseCwd));
+			}
+			const [, open, instrPath, body, close] = match;
+			const resolvedInstr = resolvePath(instrPath, baseCwd, home);
+			const seen = new Set<string>([resolvedInstr]);
+			chunks.push(`${open}${expandImports(body, seen, 0, home, dirname(resolvedInstr))}${close}`);
+			cursor = index + match[0].length;
+		}
+		if (cursor < systemPrompt.length) {
+			chunks.push(expandImports(systemPrompt.slice(cursor), new Set(), 0, home, baseCwd));
+		}
+		return chunks.join("");
+	}
+
+	let result = systemPrompt.replace(
+		/(<addendum>)([\s\S]*?)(<\/addendum>)/g,
+		(_m, open: string, body: string, close: string) =>
+			`${open}${expandImports(body, new Set(), 0, home, baseCwd)}${close}`,
+	);
+	result = result.replace(
+		projectInstrRe,
+		(full, open: string, instrPath: string, body: string, close: string) => {
+			if (!isUserGlobalContextPath(instrPath, home)) return full;
+			const resolvedInstr = resolvePath(instrPath, baseCwd, home);
+			const seen = new Set<string>([resolvedInstr]);
+			return `${open}${expandImports(body, seen, 0, home, dirname(resolvedInstr))}${close}`;
+		},
+	);
+	return result;
 }
 
 function readCached(absPath: string): string | null {
@@ -83,7 +232,13 @@ function readCached(absPath: string): string | null {
  *
  * Exported for testing; callers typically don't need to use this directly.
  */
-export function expandImports(text: string, seen: Set<string> = new Set(), depth = 0): string {
+export function expandImports(
+	text: string,
+	seen: Set<string> = new Set(),
+	depth = 0,
+	home: string = homedir(),
+	baseDir: string = process.cwd(),
+): string {
 	if (depth > MAX_DEPTH) return text;
 
 	// Split on fenced code blocks, preserving fences.
@@ -92,15 +247,15 @@ export function expandImports(text: string, seen: Set<string> = new Set(), depth
 		.map((part) => {
 			if (part.startsWith("```")) return part;
 			return part.replace(IMPORT_RE, (match, lead: string, rawPath: string) => {
-				const abs = resolvePath(rawPath);
-				if (seen.has(abs)) {
-					// Cycle — leave the original reference verbatim.
+				const abs = resolvePath(rawPath, baseDir, home);
+				if (seen.has(abs) || isSensitivePath(abs, home)) {
+					// Cycle or sensitive path — leave the original reference verbatim.
 					return match;
 				}
 				const content = readCached(abs);
 				if (content === null) return match;
 				seen.add(abs);
-				const expanded = expandImports(content, seen, depth + 1);
+				const expanded = expandImports(content, seen, depth + 1, home, dirname(abs));
 				seen.delete(abs);
 				// Preserve the leading whitespace/anchor so surrounding layout stays intact.
 				return `${lead}${expanded}`;
@@ -110,10 +265,15 @@ export function expandImports(text: string, seen: Set<string> = new Set(), depth
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", (event, ctx: ExtensionContext) => {
 		const current = event.systemPrompt;
 		if (!current.includes("@")) return;
-		const next = expandImports(current);
+		const projectTrusted =
+			typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false;
+		const next = expandSystemPromptImports(current, {
+			projectTrusted,
+			cwd: ctx?.cwd,
+		});
 		if (next === current) return;
 		return { systemPrompt: next };
 	});

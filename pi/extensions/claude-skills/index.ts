@@ -15,8 +15,8 @@
  * and `/reload`.
  *
  * Discovery
- *   1. Ancestor walk: from `cwd` up to the git repo root (or filesystem
- *      root if not in a repo), each `.claude/skills/` directory is
+ *   1. Ancestor walk: from `cwd` up to the git repo root (or only `cwd`
+ *      itself if not in a repo), each `.claude/skills/` directory is
  *      added.
  *   2. Nested walk: descend up to NESTED_DEPTH levels under `cwd`,
  *      skipping common non-source directories (node_modules, .git,
@@ -189,21 +189,46 @@ export function countSkills(dir: string): number {
 
 /**
  * Collect `.claude/skills` directories from `cwd` walking upward to
- * the stop directory (git root, or filesystem root when not in a
- * repo). The starting `cwd` is included in the walk.
+ * the stop directory (git root, or only `cwd` itself when `stop` is
+ * `null`). The starting `cwd` is included in the walk.
  */
 export function walkAncestors(cwd: string, stop: string | null): string[] {
 	const found: string[] = [];
+	const resolvedStop = stop !== null ? path.resolve(stop) : null;
 	let cur = path.resolve(cwd);
 	while (true) {
 		const candidate = path.join(cur, ".claude", "skills");
 		if (isDir(candidate)) found.push(realpath(candidate));
-		if (stop !== null && cur === stop) break;
+		if (resolvedStop === null || cur === resolvedStop) break;
 		const parent = path.dirname(cur);
 		if (parent === cur) break;
 		cur = parent;
 	}
 	return found;
+}
+
+/**
+ * Collect project directories from outermost (git root) to `cwd` for
+ * `.claude/settings{,.local}.json` discovery. Excludes `home` (which is
+ * loaded separately as user settings). When `cwd` is not in a git repo
+ * (`root === null`), only `cwd` itself is included.
+ */
+export function collectProjectDirs(
+	cwd: string,
+	opts: { homeDir?: string; findRoot?: (start: string) => string | null } = {},
+): string[] {
+	const home = path.resolve(opts.homeDir ?? homedir());
+	const findRoot = opts.findRoot ?? findGitRoot;
+	const rawRoot = findRoot(cwd);
+	const root = rawRoot !== null ? path.resolve(rawRoot) : null;
+	const projectDirs: string[] = [];
+	let dir = path.resolve(cwd);
+	while (dir !== home) {
+		projectDirs.unshift(dir);
+		if (root === null || dir === root || dir === path.dirname(dir)) break;
+		dir = path.dirname(dir);
+	}
+	return projectDirs;
 }
 
 /**
@@ -306,6 +331,29 @@ export function discoverSkillsDirs(opts: DiscoverOptions): FoundSkillsDir[] {
 	return out;
 }
 
+// ---------- Discovery cache ----------
+
+interface CachedDiscovery {
+	skillPaths: string[];
+}
+
+const SKILLS_CACHE_KEY = Symbol.for("pi-claude-skills/cache");
+
+function getSkillsCache(): Map<string, CachedDiscovery> {
+	const g = globalThis as Record<symbol, unknown>;
+	let cache = g[SKILLS_CACHE_KEY] as Map<string, CachedDiscovery> | undefined;
+	if (!cache) {
+		cache = new Map<string, CachedDiscovery>();
+		g[SKILLS_CACHE_KEY] = cache;
+	}
+	return cache;
+}
+
+/** Clear the process-wide discovery cache. Useful in tests. */
+export function clearSkillsCache(): void {
+	getSkillsCache().clear();
+}
+
 // ---------- Extension entry ----------
 
 /**
@@ -326,23 +374,35 @@ export default function claudeSkillsExtension(pi: ExtensionAPI) {
 	const includePlugins = process.env.CLAUDE_SKILLS_INCLUDE_PLUGINS !== "0";
 
 	pi.on("resources_discover", async (event, ctx: ExtensionContext) => {
+		const cache = getSkillsCache();
+		if (event.reason === "reload") {
+			cache.clear();
+		}
+
 		const projectTrusted = ctx.isProjectTrusted();
+		const cacheKey = JSON.stringify([
+			path.resolve(event.cwd),
+			projectTrusted,
+			includeUser,
+			nestedDepth,
+			forceNested,
+			includePlugins,
+		]);
+
+		if (event.reason === "startup") {
+			const cached = cache.get(cacheKey);
+			if (cached && cached.skillPaths.every((p) => fs.existsSync(p))) {
+				return { skillPaths: [...cached.skillPaths] };
+			}
+		}
+
 		const found = projectTrusted ? discoverSkillsDirs({
 			cwd: event.cwd,
 			includeUser,
 			nestedDepth,
 			forceNested,
 		}) : includeUser ? [{ dir: path.join(homedir(), ".claude", "skills") }] : [];
-		const projectDirs: string[] = [];
-		if (projectTrusted) {
-			const root = findGitRoot(event.cwd);
-			let dir = path.resolve(event.cwd);
-			while (dir !== homedir()) {
-				projectDirs.unshift(dir);
-				if (dir === root || dir === path.dirname(dir)) break;
-				dir = path.dirname(dir);
-			}
-		}
+		const projectDirs = projectTrusted ? collectProjectDirs(event.cwd) : [];
 		const plugins = includePlugins ? discoverPluginSkills({
 			cwd: event.cwd, projectTrusted, projectDirs,
 		}) : { sources: [], diagnostics: [] };
@@ -381,6 +441,8 @@ export default function claudeSkillsExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		return { skillPaths: [...normalized.map((n) => n.mirror), ...mirrored.skillPaths] };
+		const skillPaths = [...normalized.map((n) => n.mirror), ...mirrored.skillPaths];
+		cache.set(cacheKey, { skillPaths });
+		return { skillPaths };
 	});
 }

@@ -49,7 +49,7 @@ export interface TransformInlineSkillsOptions {
 // ---------- Cursor context helpers ----------
 
 const START_OF_MESSAGE_SLASH_RE = /^\s*\/[^\s]*$/;
-const MID_PROMPT_SLASH_RE = /(?:^|\s)(\/[^\s/]*)$/;
+const MID_PROMPT_SLASH_RE = /(?:^|[\s(["'])(\/[^\s/]*)$/;
 
 /**
  * True when the cursor is inside a slash token at the very start of the
@@ -163,23 +163,26 @@ export function scoreSkillMatch(
 	const name = bareName.toLowerCase();
 	if (query === "") return 0;
 
+	const normName = name.replace(/_/g, "-");
+	const normQuery = query.replace(/_/g, "-");
+
 	// 1. Exact bare name match (`/notes` -> `notes`).
-	if (name === query) return 0;
+	if (name === query || normName === normQuery) return 0;
 
 	// 2. Prefix of bare name (`/grill` -> `grill-me`).
-	if (name.startsWith(query)) return 10 + name.length;
+	if (name.startsWith(query) || normName.startsWith(normQuery)) return 10 + name.length;
 
-	// 3. Prefix of a hyphen-separated tail (`/report` or `/html-report` -> `acme-html-report`).
-	const segments = name.split("-");
+	// 3. Prefix of a hyphen/underscore-separated tail (`/report` or `/html-report` -> `acme-html-report`).
+	const segments = normName.split("-");
 	for (let i = 1; i < segments.length; i++) {
 		const tail = segments.slice(i).join("-");
-		if (tail === query) return 15 + i * 2 + name.length;
-		if (tail.startsWith(query)) return 20 + i * 2 + name.length;
+		if (tail === normQuery) return 15 + i * 2 + name.length;
+		if (tail.startsWith(normQuery)) return 20 + i * 2 + name.length;
 	}
 
 	// 4. Multi-segment prefix match (`/dev-docs` -> `acme-developer-docs`).
-	if (query.includes("-")) {
-		const queryParts = query.split("-").filter((p) => p.length > 0);
+	if (normQuery.includes("-")) {
+		const queryParts = normQuery.split("-").filter((p) => p.length > 0);
 		if (queryParts.length > 1) {
 			const firstIdx = matchSegmentPrefixes(segments, queryParts);
 			if (firstIdx !== -1) {
@@ -190,7 +193,7 @@ export function scoreSkillMatch(
 
 	// 5. Contiguous substring match for queries of at least 3 chars.
 	if (query.length >= 3) {
-		const idx = name.indexOf(query);
+		const idx = normName.indexOf(normQuery);
 		if (idx !== -1) {
 			return 50 + idx * 2 + name.length;
 		}
@@ -319,7 +322,8 @@ function buildSkillBlock(skill: SkillCommandInfo, readSkillFile: (p: string) => 
 }
 
 const CODE_SPAN_OR_FENCE_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
-const INLINE_SKILL_TOKEN_RE = /(^|\s)\/(skill:)?([a-z0-9-]+)(?=\s|$)/g;
+const INLINE_SKILL_TOKEN_RE =
+	/(^|[\s(["'])\/(skill:)?([A-Za-z0-9_-]+)(?=$|[\s,;!?)\]"']|\.(?![A-Za-z0-9_])|:(?=\s|$))/g;
 
 /**
  * Transform a user prompt containing inline `/skill:<name>` or `/<skill-name>`
@@ -337,8 +341,13 @@ export function transformPromptWithInlineSkills(
 	if (!text.includes("/") || text.startsWith("<skill ")) return null;
 
 	const skillMap = new Map<string, SkillCommandInfo>();
+	const skillMapLower = new Map<string, SkillCommandInfo>();
 	for (const skill of skills) {
-		skillMap.set(bareSkillName(skill.name), skill);
+		const bare = bareSkillName(skill.name);
+		skillMap.set(bare, skill);
+		if (!skillMapLower.has(bare.toLowerCase())) {
+			skillMapLower.set(bare.toLowerCase(), skill);
+		}
 	}
 	if (skillMap.size === 0) return null;
 
@@ -354,7 +363,7 @@ export function transformPromptWithInlineSkills(
 
 	let sawMidPromptToken = false;
 	let sawLeadingBareSkill = false;
-	let sawLeadingNewlineAfterSkill = false;
+	let sawLeadingNonSpaceAfterSkill = false;
 
 	// Split on fenced code blocks and inline code spans so backticked `/skill:...`
 	// or `/notes` references are left untouched.
@@ -372,23 +381,29 @@ export function transformPromptWithInlineSkills(
 		return part.replace(
 			INLINE_SKILL_TOKEN_RE,
 			(fullMatch, lead: string, skillPrefix: string | undefined, candidate: string, matchOffset: number) => {
-				const skill = skillMap.get(candidate);
+				const skill = skillMap.get(candidate) ?? skillMapLower.get(candidate.toLowerCase());
 				if (!skill) return fullMatch;
+				const canonical = bareSkillName(skill.name);
 
 				const tokenStartInText = partStart + matchOffset + lead.length;
 				const isAtStartOfPrompt = text.slice(0, tokenStartInText).trim() === "";
 
-				if (!skillPrefix && isAtStartOfPrompt && nonSkillCommands?.has(candidate)) {
+				if (
+					!skillPrefix &&
+					isAtStartOfPrompt &&
+					(nonSkillCommands?.has(candidate) || nonSkillCommands?.has(candidate.toLowerCase()))
+				) {
 					return fullMatch;
 				}
 
-				recordSkill(candidate);
+				recordSkill(canonical);
 
 				if (isAtStartOfPrompt) {
-					if (!skillPrefix) sawLeadingBareSkill = true;
+					if (!skillPrefix || candidate !== canonical) sawLeadingBareSkill = true;
 					const afterTokenIndex = tokenStartInText + 1 + (skillPrefix?.length ?? 0) + candidate.length;
-					if (text[afterTokenIndex] === "\n" || text[afterTokenIndex] === "\r") {
-						sawLeadingNewlineAfterSkill = true;
+					const nextCh = text[afterTokenIndex];
+					if (nextCh !== undefined && nextCh !== " " && nextCh !== "\t") {
+						sawLeadingNonSpaceAfterSkill = true;
 					}
 					// Strip the leading token from the body; we'll re-prepend `/skill:<first>` below.
 					return lead;
@@ -396,7 +411,7 @@ export function transformPromptWithInlineSkills(
 
 				sawMidPromptToken = true;
 				// Keep a clean `/<skill>` reference in place so the sentence reads naturally.
-				return `${lead}/${candidate}`;
+				return `${lead}/${canonical}`;
 			},
 		);
 	});
@@ -404,12 +419,12 @@ export function transformPromptWithInlineSkills(
 	if (matchedSkillNames.length === 0) return null;
 
 	// If the prompt already started with `/skill:<name> ` and had no other skill
-	// tokens and wasn't followed directly by a newline, Pi's built-in
+	// tokens and wasn't followed directly by a newline/punctuation, Pi's built-in
 	// `_expandSkillCommand` handles it without transformation.
 	if (
 		!sawMidPromptToken &&
 		!sawLeadingBareSkill &&
-		!sawLeadingNewlineAfterSkill &&
+		!sawLeadingNonSpaceAfterSkill &&
 		matchedSkillNames.length === 1
 	) {
 		return null;

@@ -1,4 +1,9 @@
-require("obsidian").setup({
+local ok, obsidian = pcall(require, "obsidian")
+if not ok then
+    return
+end
+
+obsidian.setup({
     workspaces = {
         {
             name = "work",
@@ -6,8 +11,8 @@ require("obsidian").setup({
         },
     },
     daily_notes = {
-        folder = "03-daily/2026",
-        date_format = "%Y-%m-%d",
+        folder = "03-daily",
+        date_format = "%Y/%Y-%m-%d",
         template = "00-meta/templates/daily-notes.md",
     },
     templates = {

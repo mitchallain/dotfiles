@@ -1,4 +1,9 @@
-require'treesitter-context'.setup{
+local ok, ts_context = pcall(require, 'treesitter-context')
+if not ok then
+    return
+end
+
+ts_context.setup{
     enable = true,
     max_lines = 6,
     trim_scope = 'outer',

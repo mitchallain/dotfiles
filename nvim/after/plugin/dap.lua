@@ -1,7 +1,15 @@
-local dap, dapui = require("dap"), require("dapui")
+local ok_dap, dap = pcall(require, "dap")
+local ok_dapui, dapui = pcall(require, "dapui")
+if not ok_dap or not ok_dapui then
+  return
+end
 dapui.setup()
 
-require('dap-python').setup('/usr/bin/python')
+local ok_dap_py, dap_python = pcall(require, "dap-python")
+if ok_dap_py then
+  local python_path = vim.fn.exepath("python3")
+  dap_python.setup(python_path ~= "" and python_path or "python3")
+end
 table.insert(dap.configurations.python, {
   type = 'python',
   request = 'attach',
@@ -47,4 +55,7 @@ dap.listeners.before.event_exited["dapui_config"] = function()
   dapui.close()
 end
 
-require("nvim-dap-virtual-text").setup()
+local ok_vt, dap_vt = pcall(require, "nvim-dap-virtual-text")
+if ok_vt then
+  dap_vt.setup()
+end

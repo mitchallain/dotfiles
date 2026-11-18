@@ -45,6 +45,7 @@
     ~/.pi/agent/CLAUDE.md: claude/CLAUDE.md
     ~/.pi/agent/extensions: pi/extensions
     ~/.pi/agent/keybindings.json: pi/keybindings.json
+    ~/.pi/agent/pi-fff.json: pi/pi-fff.json
     ~/.pi/agent/settings.json: pi/settings.json
     ~/.pi/agent/skills: pi/skills
     ~/.pi/agent/themes: pi/themes

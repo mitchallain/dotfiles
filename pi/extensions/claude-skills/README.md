@@ -27,6 +27,11 @@ Run `/reload`, then type `/skill:` to browse; for example,
 - Any `learning-protocol@*` plugin is excluded in Pi because
   the personal `~/.claude/skills/learning-protocol` skill is already loaded.
   Other duplicate names use Pi's usual first-found/collision behavior.
+- Caches discovered and mirrored `skillPaths` per process
+  (`globalThis[Symbol.for("pi-claude-skills/cache")]`) so `/clear` and `/new`
+  reuse the existing `/tmp/pi-claude-skills-<pid>/` mirror without re-walking
+  directories or repeating the startup toast. `/reload` (or a missing mirror
+  path) invalidates and rebuilds the cache.
 
 **Skills only:** importing does not load Claude commands, agents, hooks, MCP
 servers, LSP configuration, or executable plugin code. A loaded skill may still

@@ -31,8 +31,13 @@ local function on_attach(bufnr)
   vim.keymap.set('n', '<C-t>', api.tree.toggle, opts('Toggle'))
 end
 
+local ok_nvim_tree, nvim_tree = pcall(require, "nvim-tree")
+if not ok_nvim_tree then
+  return
+end
+
 -- Setup nvim-tree
-require("nvim-tree").setup({
+nvim_tree.setup({
   on_attach = on_attach,
   -- Sorting options
   sort = {
@@ -120,6 +125,7 @@ vim.keymap.set('n', '<C-f>', ':NvimTreeFindFile<CR>', { noremap = true, silent =
 -- Custom highlight for untracked files - use a more readable red/orange
 -- Use autocmd to ensure it applies after colorscheme loads
 vim.api.nvim_create_autocmd("ColorScheme", {
+  group = vim.api.nvim_create_augroup("mallain_nvim_tree", { clear = true }),
   pattern = "*",
   callback = function()
     vim.api.nvim_set_hl(0, 'NvimTreeGitNew', { fg = '#cb4b16' })  -- Solarized orange (brighter red)
@@ -133,8 +139,12 @@ vim.api.nvim_set_hl(0, 'NvimTreeGitNewIcon', { fg = '#cb4b16' })
 -- Patch Explorer:reload to re-resolve symlink targets on refresh.
 -- Upstream only updates fs_stat but never re-calls fs_realpath, so stale
 -- link_to values persist (common with nix store symlinks after rebuilds).
-local Explorer = require("nvim-tree.explorer")
-local orig_reload = Explorer.reload
+local ok_exp, Explorer = pcall(require, "nvim-tree.explorer")
+if not ok_exp then
+  return
+end
+Explorer._mallain_orig_reload = Explorer._mallain_orig_reload or Explorer.reload
+local orig_reload = Explorer._mallain_orig_reload
 function Explorer:reload(node, project)
   local result = orig_reload(self, node, project)
   if result then

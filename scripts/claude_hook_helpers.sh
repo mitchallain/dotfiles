@@ -32,19 +32,38 @@ get_tmux_info() {
   fi
 }
 
-# Write a debug log entry
+# Return the debug log file path when CLAUDE_HOOK_DEBUG=1, or empty otherwise.
+# Args: $1 = hook name (e.g. "notification", "stop")
+get_hook_debug_log() {
+  if [ "${CLAUDE_HOOK_DEBUG:-0}" != "1" ]; then
+    return 0
+  fi
+  local hook_name="$1"
+  local log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/claude-hooks"
+  echo "$log_dir/${hook_name}.log"
+}
+
+# Write a debug log entry (no-op when log_file is empty)
 # Args: $1 = log file path, $2 = message
 log_debug() {
   local log_file="$1"
   local message="$2"
-  echo "$message" >> "$log_file"
+  [ -z "$log_file" ] && return 0
+  [ -L "$log_file" ] && return 1
+  (umask 077 && printf '%s\n' "$message" >> "$log_file")
 }
 
-# Initialize a debug log file with timestamp
+# Initialize a debug log file with timestamp (no-op when log_file is empty)
 # Args: $1 = log file path
 init_debug_log() {
   local log_file="$1"
-  echo "$(date) - Script running" > "$log_file"
+  [ -z "$log_file" ] && return 0
+  local log_dir
+  log_dir="$(dirname "$log_file")"
+  mkdir -p -m 700 "$log_dir" || return 1
+  chmod 700 "$log_dir" 2>/dev/null || true
+  [ -L "$log_file" ] && return 1
+  (umask 077 && printf '%s - Script running\n' "$(date)" > "$log_file")
 }
 
 # Get appropriate notification icon based on context

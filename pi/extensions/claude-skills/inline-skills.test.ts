@@ -36,6 +36,11 @@ const SAMPLE_SKILLS: SkillCommandInfo[] = [
 		description: "Save and retrieve notes",
 		sourceInfo: { source: "local", scope: "user", path: "/skills/notes/SKILL.md" },
 	},
+	{
+		name: "skill:my_Custom_Skill",
+		description: "Skill with underscores and uppercase",
+		sourceInfo: { source: "local", scope: "user", path: "/skills/my_Custom_Skill/SKILL.md" },
+	},
 ];
 
 test("extractMidPromptSlashPrefix distinguishes start-of-message from mid-prompt slash tokens", () => {
@@ -219,3 +224,47 @@ test("transformPromptWithInlineSkills expands mid-prompt and bare skill referenc
 		`/skill:grill-me <skill name="notes" location="/skills/notes/SKILL.md">\nReferences are relative to /skills/notes.\n\nNotes body from /skills/notes/SKILL.md\n</skill>\n\nuse /grill-me and /notes here`,
 	);
 });
+
+test("transformPromptWithInlineSkills handles trailing punctuation, parens, underscores, and uppercase", () => {
+	assert.equal(
+		transformPromptWithInlineSkills("use /grill-me, then summarize", SAMPLE_SKILLS),
+		"/skill:grill-me use /grill-me, then summarize",
+	);
+	assert.equal(
+		transformPromptWithInlineSkills("please run /skill:grill-me.", SAMPLE_SKILLS),
+		"/skill:grill-me please run /grill-me.",
+	);
+	assert.equal(
+		transformPromptWithInlineSkills("check this (/grill-me)!", SAMPLE_SKILLS),
+		"/skill:grill-me check this (/grill-me)!",
+	);
+	assert.equal(
+		transformPromptWithInlineSkills("can you /grill-me? or /grill-me: focus on auth", SAMPLE_SKILLS),
+		"/skill:grill-me can you /grill-me? or /grill-me: focus on auth",
+	);
+	assert.equal(
+		transformPromptWithInlineSkills("/skill:grill-me, check my plan", SAMPLE_SKILLS),
+		"/skill:grill-me , check my plan",
+	);
+
+	// Underscores and mixed-case skill names
+	assert.equal(
+		transformPromptWithInlineSkills("try /my_Custom_Skill; thanks", SAMPLE_SKILLS),
+		"/skill:my_Custom_Skill try /my_Custom_Skill; thanks",
+	);
+	assert.equal(
+		transformPromptWithInlineSkills("try /my_custom_skill.", SAMPLE_SKILLS),
+		"/skill:my_Custom_Skill try /my_Custom_Skill.",
+	);
+	assert.deepEqual(
+		matchSkills(SAMPLE_SKILLS, "/custom_skill").map((i) => i.value),
+		["skill:my_Custom_Skill"],
+	);
+	assert.equal(extractMidPromptSlashPrefix(["check (/grill"], 0, 13), "/grill");
+
+	// File extensions, subpaths, and unknown namespaces do NOT false-positive
+	assert.equal(transformPromptWithInlineSkills("read /notes.md please", SAMPLE_SKILLS), null);
+	assert.equal(transformPromptWithInlineSkills("read /notes/todo.md please", SAMPLE_SKILLS), null);
+	assert.equal(transformPromptWithInlineSkills("use /notes:other please", SAMPLE_SKILLS), null);
+});
+

@@ -6,7 +6,12 @@
 -- ============================================================================
 
 -- Setup nvim-treesitter for parser installation
-require'nvim-treesitter'.setup {
+local ok_ts, nvim_ts = pcall(require, 'nvim-treesitter')
+if not ok_ts then
+  return
+end
+
+nvim_ts.setup {
   -- Directory to install parsers and queries to (prepended to `runtimepath`)
   install_dir = vim.fn.stdpath('data') .. '/site'
 }
@@ -31,7 +36,7 @@ local parsers_to_install = {
 }
 
 -- Install parsers asynchronously (this is a no-op if already installed)
-require('nvim-treesitter').install(parsers_to_install)
+nvim_ts.install(parsers_to_install)
 
 -- ============================================================================
 -- Treesitter Highlighting (now built into Neovim)

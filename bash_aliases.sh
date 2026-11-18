@@ -110,24 +110,17 @@ gitstat () {
     echo ""
 }
 
-# Stash, checkout, apply stash
-# If stash returns a non-zero exit status, don't apply
-gitsco () {
-    git stash
-    git checkout "$1"
-    git stash pop
-}
-
 # compare two commits for common histories, returning if one is an ancestor of the other
 gitcompare () {
+    local commit1 commit2
     if [ $# -eq 0 ]; then
         commit1=$(fcommit)
         if [ -z "$commit1" ]; then
-            exit 1
+            return 1
         fi
         commit2=$(fcommit)
         if [ -z "$commit2" ]; then
-            exit 1
+            return 1
         fi
     else
         commit1=$1
@@ -173,7 +166,13 @@ fi
 # Example     : 'trash file1 file2'
 # Args:
 #     $@: files to move to trash
-trash () { command mv "$@" ~/.local/share/Trash ; }
+trash () {
+    if command -v gio >/dev/null 2>&1; then
+        gio trash "$@"
+    else
+        mkdir -p ~/.local/share/Trash/files && command mv -t ~/.local/share/Trash/files -- "$@"
+    fi
+}
 
 
 # Open file(s) in the background using xdg-open
@@ -199,8 +198,11 @@ xopen() {
 #
 # Example: 'savetmuxbuffer ROS bringup 0 /tmp/bringup.log'
 savetmuxbuffer () {
-    /usr/bin/tmux send-keys -t "$1":"$2"."$3" C-b ":capture-pane -e -S 10000" C-m
-    /usr/bin/tmux send-keys -t "$1":"$2"."$3" C-b ":save-buffer $4" C-m
+    if [ $# -lt 4 ]; then
+        echo "Usage: savetmuxbuffer <session> <window> <pane> <outfile>" >&2
+        return 1
+    fi
+    tmux capture-pane -p -e -S -10000 -t "$1:$2.$3" > "$4"
 }
 
 
@@ -250,176 +252,11 @@ unmvgitmv () {
 }
 
 # ----------------------------------------
-# 3. ROS AND ROBOTICS DEVELOPMENT
+# 3. BUILD, WATCH & NIX HELPERS
 # ----------------------------------------
 
-# Preferred pylint config
-alias pylintrc="pylint --rcfile=~/.pylintrc"
-
-# #   ROS aliases
-alias rosenv='printenv | grep -i ROS'
-alias rosgdb="rosrun --prefix 'gdb -ex run --args' "
-alias rosprofile="rosrun --prefix 'valgrind --tool=callgrind' "
-alias rosmemcheck="rosrun --prefix 'valgrind --tool=memcheck' "
-
-# Set the logger level for a ROS node
-# Args:
-#    $1: node name
-#    $2: logger name
-#    $3: log level
-#
-# Example: 'rosloglvl ultra_workspace_manager rospy debug'
-rosloglvl () {
-    rosservice call "$2"/set_logger_level "logger='ros.$1'"$'\r'"level='$3'"
-}
-
-# Reset any overlays by sourcing the default ROS environment, then source
-# the workspace containing the current directory, if any.
-sws () {
-    # shellcheck source=/opt/ros/noetic/setup.bash
-    source /opt/ros/"$ROS_DISTRO"/setup.bash;
-    local wspath
-    wspath="$(catkin locate 2>/dev/null)"
-
-    # check if in a workspace and setup.bash exists
-    if [ -n "$wspath" ] && [ -f "$wspath"/devel/setup.bash ]; then
-        # shellcheck source=/home/mallain/catkin_ws/devel/setup.bash
-        source "$wspath"/devel/setup.bash;
-    fi
-}
-
-# Update 'rostopic list' every 1 second, or n seconds where n is arg 1
-# Args:
-#   $1: (optional: default 1) period in seconds
-#
-# Example: 'rostopicw 2'
-rostopicw () {
-    local period=${1:-1}
-    watch -n "$period" "rostopic list"
-}
-
-# Update 'rosnode list' every 1 second, or n seconds where n is arg 1
-# Args:
-#  $1: (optional: default 1) period in seconds
-#
-# Example: 'rosnodew 2'
-rosnodew () {
-    local period=${1:-"1"}
-    watch -n "$period" "rosnode list"
-}
-
-# Replace rosmaster hostname with arg 1, assume default port
-# Args:
-#     $1: hostname
-#     $2: (optional, default '11311') port
-#
-# Example: 'rosmaster robot'
-rosmaster () {
-    local port=${2:-"11311"}
-    export ROS_MASTER_URI=http://$1:$port
-}
-
-# Search package names and paths for pattern
-# Args:
-#    $1: pattern to search for
-#
-# Example: 'rosgrep sensor'
-rosgrep () {
-    rospack list | grep "$1";
-}
-
-# Republish a Quaternion as Vector3 with Euler angles in degrees on /eulerify/<topic>
-# Args:
-#     $1: Quaternion topic to republish, or quaternion field in a message
-#     e.g. '/<topic>/pose/orientation'
-#
-# Example: 'roseulerify /pose/pose/orientation'
-roseulerify () {
-    rosrun topic_tools transform "$1" /eulerify/"$1" geometry_msgs/Vector3 \
-        'map(lambda x: x * 57.296, tf.transformations.euler_from_quaternion([m.x, m.y, m.z, m.w]))' --import tf
-}
-
-# Parse ros wiki url from package.xml and open in chrome
-# Args:
-#    $1: package name
-#
-# Example: 'roswiki robot_localization'
-roswiki () {
-    local pkgxml
-    pkgxml=$(rospack find "$1")/package.xml
-    local url
-    url=$(cat "$pkgxml" | grep http | cut -d ">" -f 2 | cut -d "<" -f 1)
-
-    # open in chrome in the background, suppress output
-    google-chrome "$url" > /dev/null 2>&1 &
-}
-
-# Build package name from first arg and execute tests, printing results
-# Args:
-#   $1: package name
-catkin_test() {
-    local wspath
-    wspath=$(catkin locate)
-    catkin build --no-deps --catkin-make-args run_tests -- "$1" > /dev/null \
-        && catkin_test_results "$wspath"/build/"$1"
-}
-
-# Build current package and execute tests, printing results
-catkin_test_this() {
-    local pkgname
-    pkgname=$(catkin list --this -u)
-    catkin_test "$pkgname"
-}
-
-# Source containing workspace without clearing ros env, i.e. overlay ws
-catkin_source() {
-    local wspath
-    wspath=$(catkin locate 2>/dev/null)
-    if [ -n "$wspath" ] && [ -f "$wspath"/devel/setup.bash ]; then
-        # shellcheck source=/home/mallain/catkin_ws/devel/setup.bash
-        source "$wspath"/devel/setup.bash
-    else
-        echo "Not in a catkin workspace"
-    fi
-}
-
 # compdb is a tool that manipulates compilation databases generated by CMake
-if [[ -n $(command -v compdb) ]]; then
-    # Collect all translation dbs from all packages in the workspace and link to src
-    # This may require a clean build to ensure all translation dbs are generated
-    # but that is left to the user to decide
-    # Args:
-    #     $@: additional arguments to pass to catkin build
-    #
-    # Example: 'catkin clean -y && link_compdb'
-    # TODO: check that -DCMAKE_EXPORT_COMPILE_COMMANDS=1 is set in catkin profile
-    link_compdb() {
-        local wspath
-        wspath=$(catkin locate 2>/dev/null)
-        if [ -n "$wspath" ]; then
-            local packages
-            packages=$(catkin list -u)
-            local dbs=""
-            for pack in $packages
-            do
-                if [ -f "$wspath"/build/"$pack"/compile_commands.json ]; then
-                    dbs="$dbs -p $wspath/build/$pack"
-                else
-                    echo "No translation db for $pack"
-                fi
-            done
-            # shellcheck disable=SC2086
-            compdb $dbs list > "$wspath"/src/compile_commands.json \
-                && echo "Compilation database created at $wspath/src/compile_commands.json"
-        else
-            echo "Not in a catkin workspace"
-        fi
-    }
-
-    build_compdb() {
-        catkin build --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "$@"
-    }
-
+if [ -x "$(command -v compdb)" ]; then
     # regenerate compile_commands.json from the build/ folder, which will add
     # header-only libraries (INTERFACE libraries)
     compdb_list() {
@@ -427,56 +264,14 @@ if [[ -n $(command -v compdb) ]]; then
     }
 fi
 
-# Play a rosbag with simulated time
-rosbag_simtime() {
-    rosparam set /use_sim_time true
-    rosbag play "$1" -l --clock
-}
-
-# Try to find the package path using rospack and catkin tools. If the package
-#     is not found, return the package name.
-# Args:
-#     $1  ROS package name
-rospackpath() {
-    if rospack find "$1" > /dev/null 2>&1; then
-        rospack find "$1"
-    elif catkin locate "$1" > /dev/null 2>&1; then
-        # otherwise, use catkin locate (local workspace package search)
-        catkin locate "$1"
-    else
-        echo "$1"
-    fi
-}
-
 # entr - automatic execution of commands using kqueue or inotify
 if [ -x "$(command -v entr)" ]; then
-
-    # Re-execute all pytests within a ROS package when any test file is updated.
-    # Args:
-    #     $1      ROS package name
-    #     ${@:2}  Additional args are passed to pytest
-    entr_pytest_rospack() {
-        local packpath
-        packpath="$(rospackpath "$1")"
-        find "$packpath"/test -name "test*.py" | entr -c pytest "${@:2}" "$packpath"
-    }
-
     # Re-execute a pytest when the test*.py file is updated
     # Args:
     #     $1      Path to a pytest test*.py file
     #     ${@:2}  Additional args are passed to pytest
     entr_pytest() {
         echo "$1" | entr -c pytest "${@:2}" "$1"
-    }
-
-    # Execute catkin test when any test*.py or test*.launch file is updated.
-    # Args:
-    #     $1      ROS Package name
-    #     ${@:2}  Additional args are passed to catkin test
-    entr_test_rospack() {
-        local packpath
-        packpath="$(rospackpath "$1")"
-        find "$packpath"/test -name "test*.py" -o -name "test*.launch" | entr -c catkin test "${@:2}" "$1"
     }
 
     entr_ninja() {
@@ -496,12 +291,6 @@ if [ -f ~/.aliases/nix_aliases.sh ]; then
     . ~/.aliases/nix_aliases.sh
 fi
 
-alias nixrebuild='nixos-rebuild switch --flake /home/mallain/dev/nixos-config --use-remote-sudo'
-
-if [ -f ~/.aliases/llm_aliases.sh ]; then
-    # shellcheck source=/home/mallain/.aliases/llm_aliases.sh
-    . ~/.aliases/llm_aliases.sh
-fi
 
 
 # -------------------------------
@@ -647,15 +436,6 @@ extract () {
 # -----------------------------------------------------
 find_pid () { lsof -t -c "$@" ; }
 
-# memHogsTop, memHogsPs:  Find memory hogs
-# -----------------------------------------------------
-alias mem_hogs_top='top -l 1 -o rsize | head -20'
-alias mem_hogs_ps='ps wwaxm -o pid,stat,vsize,rss,time,command | head -10'
-
-#   cpuHogs:  Find CPU hogs
-#   -----------------------------------------------------
-alias cpu_hogs='ps wwaxr -o pid,stat,%cpu,time,command | head -10'
-
 #   #   my_ps: List processes owned by my user:
 #   ------------------------------------------------------------
 my_ps() { ps $@ -u $USER -o pid,%cpu,%mem,start,time,bsdtime,command ; }
@@ -751,14 +531,16 @@ ginja() {
     # Extract pattern (first arg) and additional ninja args
     local pattern="$1"
     shift
-    local ninja_args="$@"
+    local ninja_args=("$@")
 
     # Convert shell glob to grep regex pattern
-    # * becomes .*, ? becomes ., escape special chars
-    local regex_pattern=$(echo "$pattern" | sed 's/\./\\./g; s/\*/.*g; s/?/./g')
+    # * becomes .*, ? becomes ., escape regex special chars
+    local regex_pattern
+    regex_pattern=$(printf '%s\n' "$pattern" | sed 's/[.+^$(){}|\\]/\\&/g; s/\*/.*/g; s/?/./g')
 
     # List all targets and filter by pattern
-    local targets=$(ninja -t targets all | cut -d: -f1 | grep -E "^${regex_pattern}$")
+    local targets
+    targets=$(ninja -t targets all | cut -d: -f1 | grep -E "^${regex_pattern}$")
 
     if [ -z "$targets" ]; then
         echo "No targets match pattern: $pattern"
@@ -776,8 +558,9 @@ ginja() {
     echo ""
 
     # Build all matched targets
-    # shellcheck disable=SC2086
-    ninja $ninja_args $targets
+    local target_arr
+    mapfile -t target_arr <<< "$targets"
+    ninja "${ninja_args[@]}" "${target_arr[@]}"
 }
 
 # fzgtest - interactively select and run googletest cases

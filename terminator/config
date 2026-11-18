@@ -33,7 +33,7 @@
   [[default]]
     [[[child1]]]
       parent = window0
-      profile = solarized-dark
+      profile = default
       type = Terminal
     [[[window0]]]
       parent = ""
@@ -63,21 +63,21 @@
     [[[terminal3]]]
       order = 0
       parent = child2
-      profile = solarized-dark
+      profile = default
       type = Terminal
     [[[terminal4]]]
       order = 1
       parent = child2
-      profile = solarized-dark
+      profile = default
       type = Terminal
     [[[terminal6]]]
       order = 0
       parent = child5
-      profile = solarized-dark
+      profile = default
       type = Terminal
     [[[terminal7]]]
       order = 1
       parent = child5
-      profile = solarized-dark
+      profile = default
       type = Terminal
 [plugins]

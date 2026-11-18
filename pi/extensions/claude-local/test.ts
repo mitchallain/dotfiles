@@ -14,7 +14,7 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
+import claudeLocalExtension, {
 	buildLocalSection,
 	clearCache,
 	discoverLocalFiles,
@@ -79,12 +79,9 @@ console.log("discovery (no repo):");
 console.log("loadLocalFile expands @imports:");
 {
 	clearCache();
-	// expandImports resolves `@./` relative to process.cwd(), so run from repo.
-	const orig = process.cwd();
-	process.chdir(repo);
+	// Verify `@./` resolves against dirname(sourcePath) without needing process.chdir(repo).
 	const sources = discoverLocalFiles({ cwd: repo, findRoot: fakeRoot });
 	const file = loadLocalFile(sources[0]);
-	process.chdir(orig);
 	check(file !== null, "root file loaded");
 	check(file?.body.includes("Root rule one."), "body retains original text");
 	check(
@@ -110,6 +107,43 @@ console.log("buildLocalSection:");
 		"preserves outermost-first order",
 	);
 	check(buildLocalSection([]) === "", "empty input → empty section");
+}
+
+// --- extension project trust gating ---
+console.log("project trust gating:");
+{
+	clearCache();
+	const handlers = new Map<string, (...args: any[]) => any>();
+	const notifications: string[] = [];
+	claudeLocalExtension({
+		on(event: string, fn: (...args: any[]) => any) {
+			handlers.set(event, fn);
+		},
+	} as any);
+
+	let trusted = false;
+	const ctx = {
+		cwd: repo,
+		hasUI: true,
+		isProjectTrusted: () => trusted,
+		ui: { notify: (msg: string) => notifications.push(msg) },
+	};
+
+	await handlers.get("session_start")!({}, ctx);
+	check(notifications.length === 0, "untrusted session_start emits no notification");
+	const untrustedRes = await handlers.get("before_agent_start")!({ systemPrompt: "BASE" }, ctx);
+	check(untrustedRes === undefined, "untrusted before_agent_start does not inject CLAUDE.local.md");
+
+	// Trust granted mid-session → lazy discovery + injection works.
+	trusted = true;
+	const orig = process.cwd();
+	process.chdir(repo);
+	const trustedRes = await handlers.get("before_agent_start")!({ systemPrompt: "BASE" }, ctx);
+	process.chdir(orig);
+	check(
+		Boolean(trustedRes?.systemPrompt?.includes("## Local Instructions")),
+		"trusted before_agent_start injects CLAUDE.local.md",
+	);
 }
 
 console.log("");

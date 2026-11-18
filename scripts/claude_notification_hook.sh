@@ -9,8 +9,8 @@ if ! validate_stdin_json; then
   exit 1
 fi
 
-# Initialize debug log
-debug_log="/tmp/claude_hook_notification.log"
+# Initialize debug log (only active when CLAUDE_HOOK_DEBUG=1)
+debug_log=$(get_hook_debug_log "notification")
 init_debug_log "$debug_log"
 log_debug "$debug_log" "Notification received"
 log_debug "$debug_log" "$input"

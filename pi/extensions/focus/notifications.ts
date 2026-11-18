@@ -58,11 +58,55 @@ export function writePassthrough(payload: string): void {
 	process.stdout.write(process.env.TMUX ? `\x1bPtmux;${payload.replace(/\x1b/g, "\x1b\x1b")}\x1b\\` : payload);
 }
 
+export type ExecCallback = (err: Error | null, stdout: string, stderr: string) => void;
+
+export function execBackground(
+	command: string,
+	args: string[],
+	timeoutMs: number,
+	callback: ExecCallback = () => { /* best effort */ },
+): void {
+	const child = execFile(command, args, (err, stdout, stderr) => {
+		callback(err, String(stdout ?? ""), String(stderr ?? ""));
+	});
+	child.unref();
+	(child.stdin as { unref?: () => void } | null)?.unref?.();
+	(child.stdout as { unref?: () => void } | null)?.unref?.();
+	(child.stderr as { unref?: () => void } | null)?.unref?.();
+	if (timeoutMs > 0) {
+		const timer = setTimeout(() => {
+			try {
+				child.kill();
+			} catch {
+				// Ignore if already exited.
+			}
+		}, timeoutMs);
+		timer.unref();
+		child.once("close", () => clearTimeout(timer));
+	}
+}
+
+export function jumpToTmuxPane(
+	pane: string,
+	run: (command: string, args: string[], timeoutMs: number, callback?: ExecCallback) => void = execBackground,
+): void {
+	if (!/^%\d+$/.test(pane)) return;
+	run("agent-queue", ["jump", "--pane", pane, "--visit"], 3000, (err) => {
+		if (!err) return;
+		run(
+			"tmux",
+			["select-window", "-t", pane, ";", "select-pane", "-t", pane, ";", "switch-client", "-t", pane],
+			2000,
+		);
+	});
+}
+
 export function notify(notification: CompletionNotification): void {
 	const title = singleLine(notification.title);
 	const body = singleLine(notification.body);
+	const pane = process.env.TMUX_PANE || "";
 	const run = (command: string, args: string[]) => {
-		execFile(command, args, { timeout: 3000 }, () => { /* best effort */ });
+		execBackground(command, args, 3000);
 	};
 	switch (notificationRoute(process.env, process.platform)) {
 		case "osc99":
@@ -72,9 +116,23 @@ export function notify(notification: CompletionNotification): void {
 		case "osc777":
 			writePassthrough(`\x1b]777;notify;${title.replace(/;/g, ",")};${body.replace(/;/g, ",")}\x07`);
 			break;
-		case "linux":
-			run("notify-send", ["--app-name=Pi", `--icon=${notification.isError ? "dialog-error" : "terminal"}`, "--expire-time=10000", "--", title, body]);
+		case "linux": {
+			const args = [
+				"--app-name=Pi",
+				`--icon=${notification.isError ? "dialog-error" : "terminal"}`,
+				"--expire-time=10000",
+				...(pane ? ["--action=default=Focus"] : []),
+				"--",
+				title,
+				body,
+			];
+			execBackground("notify-send", args, 0, (_err, stdout) => {
+				if (pane && stdout.trim() === "default") {
+					jumpToTmuxPane(pane);
+				}
+			});
 			break;
+		}
 		case "mac":
 			run("osascript", ["-e", `display notification ${JSON.stringify(body)} with title ${JSON.stringify(title)}`]);
 			break;

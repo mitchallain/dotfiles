@@ -2,6 +2,9 @@
 
 " echo 'filetypes.vim'
 
+augroup mallain_filetypes
+  autocmd!
+
 """"""""""""""""""""""""""""""
 " => Source Code Files
 """"""""""""""""""""""""""""""
@@ -148,12 +151,10 @@ au FileType markdown vnoremap <leader>pp <Esc>`<i[<Esc>`>la](<Esc>"*]pa)<Esc>
 """"""""""""""""""""""""""""""
 " automatically source vimrc when changes are made
 " see also myconfig for remaps to edit and source vimrc
-augroup myvimrc
-    au!
-    au BufWritePost *.vim,.vimrc,_vimrc,vimrc,.gvimrc,_gvimrc,gvimrc so $MYVIMRC | if has('gui_running') | so $MYGVIMRC | endif
-augroup END
+  au BufWritePost *.vim,.vimrc,_vimrc,vimrc,.gvimrc,_gvimrc,gvimrc so $MYVIMRC | if has('gui_running') | so $MYGVIMRC | endif
 
 """"""""""""""""""""""""""""""
 " => Groovy
 """"""""""""""""""""""""""""""
-au BufNewFile,BufRead Jenkinsfile set filetype=groovy
+  au BufNewFile,BufRead Jenkinsfile set filetype=groovy
+augroup END

@@ -10,7 +10,10 @@ filetype indent on
 
 " Set to auto read when a file is changed from the outside
 set autoread
-autocmd FocusGained,BufEnter * checktime
+augroup mallain_basic
+  autocmd!
+  autocmd FocusGained,BufEnter * checktime
+augroup END
 
 " possibly a little more robust but so far untested
 " autocmd FocusGained,BufEnter,CursorHold,CursorHoldI * if mode() != 'c' | checktime | endif
@@ -24,7 +27,9 @@ set nu
 if !has('nvim')
   set mouse=
   set noesckeys
-  autocmd VimEnter * set t_fd= t_fe=
+  augroup mallain_basic
+    autocmd VimEnter * set t_fd= t_fe=
+  augroup END
 endif
 set clipboard=unnamed
 
@@ -88,7 +93,9 @@ set tm=500
 
 " Properly disable sound on errors on MacVim
 if has("gui_macvim")
-    autocmd GUIEnter * set vb t_vb=
+    augroup mallain_basic
+        autocmd GUIEnter * set vb t_vb=
+    augroup END
 endif
 
 " Add a bit extra margin to the left
@@ -144,7 +151,13 @@ set ffs=unix,dos,mac
 set nobackup
 set nowb
 set noswapfile
-set undodir=~/.vim/undodir  " this gives undotree access
+if !has('nvim')
+    if !isdirectory(expand('~/.vim/undodir'))
+        call mkdir(expand('~/.vim/undodir'), 'p', 0700)
+    endif
+    set undodir=~/.vim/undodir
+endif
+set undofile  " this gives undotree persistent undo
 
 
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
@@ -227,7 +240,9 @@ map <leader>tm :tabmove
 " Let 'tl' toggle between this and the last accessed tab
 let g:lasttab = 1
 nmap <leader>tl :exe "tabn ".g:lasttab<CR>
-au TabLeave * let g:lasttab = tabpagenr()
+augroup mallain_basic
+  autocmd TabLeave * let g:lasttab = tabpagenr()
+augroup END
 
 " Switch CWD to the directory of the open buffer
 map <leader>cd :cd %:p:h<cr>:pwd<cr>
@@ -240,7 +255,9 @@ catch
 endtry
 
 " Return to last edit position when opening files (You want this!)
-au BufReadPost * if line("'\"") > 1 && line("'\"") <= line("$") | exe "normal! g'\"" | endif
+augroup mallain_basic
+  autocmd BufReadPost * if line("'\"") > 1 && line("'\"") <= line("$") | exe "normal! g'\"" | endif
+augroup END
 
 nnoremap <M-J> :resize +5<cr>
 nnoremap <M-K> :resize -5<cr>
@@ -322,8 +339,16 @@ nnoremap <leader>jr ]M
 nnoremap <leader>Jr [M
 
 " Google a selection
-vnoremap <C-g> y:sil !google-chrome "? <C-r>""<cr>
-nnoremap <C-g> yiw:sil !google-chrome "? <C-r>""<cr>
+function! s:chrome_search(query) abort
+  let l:q = '? ' . trim(substitute(a:query, '\s\+', ' ', 'g'))
+  if has('nvim')
+    call jobstart(['google-chrome', l:q], {'detach': v:true})
+  else
+    call job_start(['google-chrome', l:q])
+  endif
+endfunction
+vnoremap <silent> <C-g> y:<C-u>call <SID>chrome_search(@")<cr>
+nnoremap <silent> <C-g> yiw:<C-u>call <SID>chrome_search(@")<cr>
 
 " Delete trailing white space on save, useful for some filetypes
 fun! CleanExtraSpaces()
@@ -335,7 +360,9 @@ fun! CleanExtraSpaces()
 endfun
 
 if has("autocmd")
-    autocmd BufWritePre *.txt,*.h,*.cpp,*.cc,*.py,*.sh,*.md :call CleanExtraSpaces()
+    augroup mallain_basic
+        autocmd BufWritePre *.txt,*.h,*.cpp,*.cc,*.py,*.sh,*.md :call CleanExtraSpaces()
+    augroup END
 endif
 
 nnoremap <leader>tw :call CleanExtraSpaces()<cr>
@@ -367,19 +394,6 @@ map <leader>ss :setlocal spell!<cr>
 " https://vim.fandom.com/wiki/Selecting_your_pasted_text
 nnoremap <expr> gp '`[' . strpart(getregtype(), 0, 1) . '`]'
 
-
-" https://github.com/tjdevries/config_manager/blob/83b6897e83525efdfdc24001453137c40373aa00/xdg_config/nvim/plugin/keymaps.vim#L45-L53
-" Execute a single line or selection of vimscript or lua
-function! s:executor() abort
-  if &ft == 'lua'
-    " echo "test"
-    call execute(printf(":lua %s", getline(".")))
-  elseif &ft == 'vim'
-    exe getline(">")
-  endif
-endfunction
-nnoremap <leader>xl :call <SID>executor()<CR>
-vnoremap <leader>xl :<C-w>exe join(getline("'<","'>"),'<Bar>')<CR>
 
 " Execute this file
 if !exists('*basic#save_and_exec')

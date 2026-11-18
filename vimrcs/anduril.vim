@@ -1,1 +1,1 @@
-/home/mallain/dotfiles/anduril-private-dotfiles/anduril.vim
+../anduril-private-dotfiles/anduril.vim

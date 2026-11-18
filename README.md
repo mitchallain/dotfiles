@@ -1,29 +1,25 @@
 # dotfiles
 
-This repository tracks my bash shell configuration and the configuration of many
-tools that I use with Ubuntu (18.04).
+This repository tracks my shell, editor, terminal, and coding-agent
+configuration across NixOS and Linux machines.
 
-This repository uses the awesome
-[dotbot](https://github.com/anishathalye/dotbot) tool to "bootstrap" my
-dotfiles. I primarily use it for creating and updating the symlinks from my home
-folder to the `~/.dotfiles` folder containing this repo, rather than using it to
-set up new systems.
+## NixOS (Primary)
 
-## `private` submodule
+On NixOS, symlinks into `$HOME` are managed declaratively via Home Manager in
+my separate `nixos-config` repository (`home/base.nix` using
+`mkOutOfStoreSymlink`).
 
-The private directory submodule is hosted separately, and contains configuration
-specific to my work. The `~/.bashrc` file checks the existence of most of these
-files prior to sourcing them and as such, should succeed without the private
-directory present.
+## Legacy Dotbot Bootstrap (Non-NixOS)
 
-## NixOS
+[dotbot](https://github.com/anishathalye/dotbot) (`./install` /
+`install.conf.yaml`) and `scripts/install_funcs.sh` are kept as legacy
+pre-NixOS bootstrap/reference for Ubuntu systems and are not actively maintained.
 
-This dotfiles repository works on both NixOS and non-NixOS systems.
+## Private Submodules
 
-For NixOS-specific system configuration, see my separate nixos-config
-repository.
-
-Installation: `git clone && cd dotfiles && ./install`
+Machine- and work-specific configuration lives in separate private submodules.
+Shell configs check for file existence before sourcing them so public configs
+still load when private submodules are absent.
 
 ## TODO
 

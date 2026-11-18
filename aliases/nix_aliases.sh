@@ -159,7 +159,8 @@ runPhase2() {
 
 runPhases () {
     if [ -z "${IN_NIX_SHELL:-}" ]; then
-        echo "error: IN_NIX_SHELL is unset, please run from a devshell"
+        echo "error: IN_NIX_SHELL is unset, please run from a devshell" >&2
+        return 1
     fi
 
     local status=0
@@ -174,7 +175,7 @@ runPhases () {
     if [ "$(basename "$toplevel")" = "build" ]; then
         toplevel=$(dirname "$toplevel")
         echo "Entering $toplevel with 'cd ..'"
-        cd ..
+        cd .. || { echo "Failed to enter $toplevel" >&2; return 1; }
     fi
 
     for phase in "$@"; do
@@ -191,19 +192,19 @@ runPhases () {
         fi
 
         if [ "$actphase" = "cleanPhase" ]; then
-            cd "$toplevel" || (echo "Failed to enter $toplevel" && return 1)
+            cd "$toplevel" || { echo "Failed to enter $toplevel" >&2; return 1; }
             rm -rf build
             continue
         elif [ "$actphase" = "buildPhase" ] || [ "$actphase" = "checkPhase" ] \
             || [ "$actphase" = "installPhase" ] || [ "$actphase" = "fixupPhase" ]; then
             echo "Entering $toplevel/build"
+            cd "$toplevel/build" || { echo "Failed to enter $toplevel/build" >&2; return 1; }
             if [ "$actphase" = "installPhase" ] && [ -n "${prefix:-}" ]; then
                 echo "Removing $prefix directory"
                 rm -rf "$prefix"
             fi
-            cd "$toplevel/build" || (echo "Failed to enter $toplevel/build" && return 1)
         else
-            cd "$toplevel" || (echo "Failed to enter $toplevel" && return 1)
+            cd "$toplevel" || { echo "Failed to enter $toplevel" >&2; return 1; }
         fi
 
         # run phase and capture exit status
@@ -214,24 +215,19 @@ runPhases () {
         status=${PIPESTATUS[0]}
 
         if [ "$status" -ne 0 ]; then
-            alert "'$actphase' failed!"
+            command -v notify-send >/dev/null 2>&1 && \
+                notify-send --urgency=normal -i error "runPhases" "'$actphase' failed!"
         fi
     done
 
     # if all successful, alert
     if [ "$status" -eq 0 ]; then
-        alert "Nix phase(s) succeeded!"
+        command -v notify-send >/dev/null 2>&1 && \
+            notify-send --urgency=normal -i terminal "runPhases" "Nix phase(s) succeeded!"
     fi
 
     return $status
 }
-
-# if llm is executable
-if [ -x "$(command -v llm)" ]; then
-    splain () {
-        llm "Please explain this error" < /tmp/nix_runphase_out.txt
-    }
-fi
 
 # useful in combination with nix-direnv
 # Copied from "direnv hook bash" output:
@@ -284,7 +280,10 @@ if command -v fzf &> /dev/null; then
     }
 
     anix-store-cd () {
-        cd "$(anix-store-explore)" || exit
+        local dir
+        dir=$(anix-store-explore)
+        [[ -z "$dir" ]] && return
+        cd "$dir" || return 1
     }
 fi
 

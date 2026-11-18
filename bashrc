@@ -174,40 +174,7 @@ fi
 
 
 # OS-specific setup
-# TODO: path manipulation doesn't really belong in bashrc
-# On NixOS, conda is not installed - these blocks are silent no-ops
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    # >>> conda initialize >>>
-    # !! contents within this block are managed by 'conda init' !!
-    __conda_setup="$('/home/mallain/anaconda2/bin/conda' 'shell.bash' 'hook' 2> /dev/null)"
-    if [ $? -eq 0 ]; then
-        eval "$__conda_setup"
-    else
-        if [ -f "/home/mallain/anaconda2/etc/profile.d/conda.sh" ]; then
-            . "/home/mallain/anaconda2/etc/profile.d/conda.sh"
-        else
-            export PATH="/home/mallain/anaconda2/bin:$PATH"
-        fi
-    fi
-    unset __conda_setup
-    # <<< conda initialize <<<
-
-elif [[ "$OSTYPE" == "darwin"* ]]; then
-    # >>> conda initialize >>>
-    # !! Contents within this block are managed by 'conda init' !!
-    __conda_setup="$('/Users/mallain/opt/anaconda3/bin/conda' 'shell.bash' 'hook' 2> /dev/null)"
-    if [ $? -eq 0 ]; then
-        eval "$__conda_setup"
-    else
-        if [ -f "/Users/mallain/opt/anaconda3/etc/profile.d/conda.sh" ]; then
-            . "/Users/mallain/opt/anaconda3/etc/profile.d/conda.sh"
-        else
-            export PATH="/Users/mallain/opt/anaconda3/bin:$PATH"
-        fi
-    fi
-    unset __conda_setup
-    # <<< conda initialize <<<
-
+if [[ "$OSTYPE" == "darwin"* ]]; then
     export BASH_SILENCE_DEPRECATION_WARNING=1
 fi
 
@@ -215,14 +182,6 @@ fi
 bind 'set show-all-if-ambiguous on'
 # bind 'TAB:menu-complete'
 bind Space:magic-space
-
-#if [[ -f ~/.local/lib/python2.7/site-packages/powerline/bindings/bash/powerline.sh && ! -n $SSH_CONNECTION ]]; then
-#    source ~/.local/lib/python2.7/site-packages/powerline/bindings/bash/powerline.sh
-#fi
-
-# TODO: have seen recommendations to omit this line as it should be set by the 
-# terminal emulator
-export TERM=xterm-256color
 
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm

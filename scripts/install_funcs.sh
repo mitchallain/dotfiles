@@ -24,7 +24,7 @@ install_core_utils () {
 
     # bat is installed as batcat due to clash with another package
     mkdir -p ~/.local/bin
-    if [ -f ~/usr/bin/batcat ] && [ ! -f ~/.local/bin/bat ]; then
+    if [ -f /usr/bin/batcat ] && [ ! -f ~/.local/bin/bat ]; then
         ln -s /usr/bin/batcat ~/.local/bin/bat
     fi
 }
@@ -114,7 +114,7 @@ install_alfred () {
 install_gitbatch () {
     gitbatchv="0.5.0"
     cd ~/Downloads || exit 1
-    curl -OL https://github.com/isacikgoz/gitbatch/releases/download/vi${gitbatchv}/gitbatch_${gitbatchv}_linux_amd64.tar.gz
+    curl -OL https://github.com/isacikgoz/gitbatch/releases/download/v${gitbatchv}/gitbatch_${gitbatchv}_linux_amd64.tar.gz
     tar xzf gitbatch_${gitbatchv}_linux_amd64.tar.gz
     sudo mv gitbatch /usr/local/bin
 }
@@ -258,7 +258,7 @@ install_obsidian () {
     obsidian_version="1.5.3"
     wget -P ~/Downloads/ "https://github.com/obsidianmd/obsidian-releases/releases/download/v$obsidian_version/Obsidian-$obsidian_version.AppImage"
     chmod +x ~/Downloads/Obsidian-$obsidian_version.AppImage
-    ail-cli integrate ~/Downloads/Obsidian-$obsidian_version.Appimage
+    ail-cli integrate ~/Downloads/Obsidian-$obsidian_version.AppImage
 }
 
 # newer versions of flameshot are not always available through apt
@@ -270,7 +270,7 @@ install_flameshot () {
 }
 
 install_diff_so_fancy () {
-    diff_so_fancy_version="v1.4.4"
+    diff_so_fancy_version="1.4.4"
     wget -P ~/bin/ "https://github.com/so-fancy/diff-so-fancy/releases/download/v${diff_so_fancy_version}/diff-so-fancy"
     chmod u+x ~/bin/diff-so-fancy
 }

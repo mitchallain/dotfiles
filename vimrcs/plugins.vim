@@ -2,10 +2,16 @@
 " echo 'plugins.vim'
 
 " See https://github.com/junegunn/vim-plug/wiki/tips#automatic-installation
+augroup mallain_plugins
+  autocmd!
+augroup END
+
 if empty(glob('~/.vim/autoload/plug.vim'))
   silent !curl -fLo ~/.vim/autoload/plug.vim --create-dirs
     \ https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
-  autocmd VimEnter * PlugInstall --sync | source $MYVIMRC
+  augroup mallain_plugins
+    autocmd VimEnter * PlugInstall --sync | source $MYVIMRC
+  augroup END
 endif
 
 " Function from vim-plug docs "Conditional activation"
@@ -82,8 +88,6 @@ call plug#begin('~/.vim/plugged')
   " Solarized for neovim (removed packer dependency)
   Plug 'mitchallain/neosolarized.nvim', Cond(has('nvim'), { 'branch': 'main' })
   Plug 'tjdevries/colorbuddy.nvim', Cond(has('nvim'))
-  " Colorizer for hex codes, etc
-  Plug 'norcalli/nvim-colorizer.lua', Cond(has('nvim'))
 
   " === Treesitter ===
   Plug 'nvim-treesitter/nvim-treesitter', Cond(has('nvim'), {'do': ':TSUpdate'})
@@ -200,7 +204,7 @@ set rtp+=~/.fzf
 " --style=default disables fzf's new border/status UI which breaks in nvim's terminal buffer
 nnoremap <c-p> :FZF --style=default --keep-right -i --delimiter / --nth -1,..<cr>
 " Do not respect ignored files, --no-ignore implies --no-ignore-dot, --no-ignore-exclude, --no-ignore-global, no-ignore-parent and --no-ignore-vcs
-nnoremap <c-[> :call fzf#run(fzf#wrap({'source': 'rg -i --files --no-ignore --hidden'}))<cr>
+nnoremap <leader>fa :call fzf#run(fzf#wrap({'source': 'rg -i --files --no-ignore --hidden', 'options': '--style=default'}))<cr>
 inoremap <expr> <c-x><c-f> fzf#vim#complete#path('rg --files')
 
 " :Rga - Ripgrep search all files, including VCS ignored
@@ -275,13 +279,15 @@ nnoremap <leader>mg :!pkill grip 2>/dev/null; grip --browser "%" &<CR>
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
 " => vim surround
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
-autocmd FileType markdown let b:surround_105 = "*\r*" " i = 105
-autocmd FileType markdown let b:surround_98 = "**\r**" " b = 98
-autocmd FileType markdown let b:surround_99 = "```\n\r\n```" " b = 98
+augroup mallain_plugins
+  autocmd FileType markdown let b:surround_105 = "*\r*" " i = 105
+  autocmd FileType markdown let b:surround_98 = "**\r**" " b = 98
+  autocmd FileType markdown let b:surround_99 = "```\n\r\n```" " c = 99
 
-" not sure if this is working yet
-autocmd FileType python let b:surround_100 = "\"\"\"\r\"\"\"" " d = 100
-autocmd FileType python let b:surround_115 = "'''\r'''" " s = 115
+  " not sure if this is working yet
+  autocmd FileType python let b:surround_100 = "\"\"\"\r\"\"\"" " d = 100
+  autocmd FileType python let b:surround_115 = "'''\r'''" " s = 115
+augroup END
 
 
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""

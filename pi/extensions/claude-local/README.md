@@ -69,6 +69,9 @@ re-discovers).
 - User-level `~/.claude/CLAUDE.local.md` — `CLAUDE.local.md` is a
   project-scoped concept; user-global prefs live in `CLAUDE.md` /
   `AGENTS.md` (and reach pi via `at-imports`).
-- Trust gating — like the sibling `claude-rules` / `claude-skills`
-  extensions, project-local files are read directly. `CLAUDE.local.md` is
-  low-risk personal notes by convention.
+
+## Security
+
+- Discovery and prompt injection require `ctx.isProjectTrusted()`, matching
+  the sibling `claude-skills` extension, so untrusted repositories cannot
+  inject `CLAUDE.local.md` instructions or `@import` local files.

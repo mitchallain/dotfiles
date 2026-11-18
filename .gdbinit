@@ -1,4 +1,4 @@
-set auto-load safe-path /
+add-auto-load-safe-path /nix/store
 
 # https://github.com/symphorien/nixseparatedebuginfod#manual-installation-without-the-module
 set debuginfod enabled on
@@ -24,10 +24,11 @@ set detach-on-fork off
 
 
 # Register pretty printers for UE4 classes
-python 
+python
+import os
 import sys
 
-sys.path.append('/home/mallain/.config/Epic/GDBPrinters/')
+sys.path.append(os.path.expanduser('~/.config/Epic/GDBPrinters/'))
 
 try:
     from UE4Printers import register_ue4_printers
@@ -39,8 +40,10 @@ end
 
 # Register pretty printers for Eigen classes
 python
+import os
 import sys
-sys.path.insert(0, '/home/mallain/dotfiles/gdb/')
+
+sys.path.insert(0, os.path.expanduser('~/dotfiles/gdb/'))
 try:
     from eigen_printers import register_eigen_printers
     register_eigen_printers(None)
