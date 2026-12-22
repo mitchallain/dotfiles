@@ -19,7 +19,8 @@ When adding, renaming, or deleting a linked file or directory here, update the c
   - Wrap all `autocmd`s in named `augroup`s with `autocmd!` / `{ clear = true }` so re-sourcing is idempotent.
   - Guard top-level plugin `require(...)` calls in `nvim/after/plugin/*.lua` with `pcall` so fresh launches before `:PlugInstall` do not emit Lua stacktraces.
 - **Sourced shell configs (`bashrc`, `bash_aliases.sh`, `fzf_functions.sh`, `aliases/*.sh`):** Sourced into interactive shells — always use `return` (never `exit`), declare helper variables `local`, and avoid mutating global `IFS`.
-- **Pi extensions (`pi/extensions/`):** `@earendil-works/pi-*` packages are provided at runtime by Pi's embedded loader rather than local `node_modules`. Keep pure logic/helpers using `import type` only so they remain runnable directly under `node`.
+- **Pi extensions (`pi/extensions/`):** `@earendil-works/pi-*` packages are provided at runtime by Pi's embedded loader rather than local `node_modules`. Keep pure logic/helpers using `import type` only (or lazy dynamic `import()` with a pure-JS fallback when runtime `@earendil-works/pi-tui` helpers are needed) so tests remain runnable directly under `node`. Note that `raw-context-footer/index.test.ts` imports `@earendil-works/pi-tui` directly and is therefore omitted from the standalone `node --test` command below.
+- **Pi TUI dialogs in `tuiMode: "regular"`:** Bound custom dialog heights to the terminal viewport and wrap long-lived prompts in `ctx.ui.setWorkingVisible(false)` (`try`/`finally`) — `custom-prompt.ts` leaves a standalone `Working` row above the editor, and any render update above the viewport forces a full screen/scrollback clear. Use inline `ctx.ui.custom(..., { blocked })` rather than `overlay: true` when blocked-state reporting is required.
 
 ## Verification
 
