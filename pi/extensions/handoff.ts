@@ -1,13 +1,34 @@
 /**
  * Handoff extension
  *
- * /handoff              — model writes HANDOFF.md → new session → editor pre-filled to read it
- * /handoff <goal>       — same, with a focus for the new session
+ * /handoff              — model writes/updates HANDOFF.md → new session → submits prompt to read it
+ * /handoff <goal>       — same, extracting deep context for <goal> and steering the new session toward it
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+
+export function buildHandoffWritePrompt(opts: {
+	goal: string;
+	hasExisting: boolean;
+}): string {
+	const action = opts.hasExisting
+		? "Update HANDOFF.md in the current directory (read the existing file first if you haven't in this session so you preserve still-relevant context from prior sessions)."
+		: "Write HANDOFF.md in the current directory for this session.";
+
+	const focusClause = opts.goal
+		? `The next session's goal will be: "${opts.goal}". Keep the full record of completed work, key decisions/gotchas, and current repo/git state, and extract especially thorough context for that goal (exact files/symbols, findings, constraints, commands, and dead ends to avoid), framing Next Steps around it.`
+		: "Be thorough — cover completed work, key decisions/gotchas, current repo/git state, and clear next steps so a fresh session can pick right up.";
+
+	return `${action} ${focusClause} Write the file directly without asking for confirmation.`;
+}
+
+export function buildHandoffReadPrompt(goal: string): string {
+	return goal
+		? `Read HANDOFF.md in the current directory for context from the previous session, then focus on: ${goal}`
+		: "Read HANDOFF.md in the current directory. It contains the full context from the previous session. Continue from where we left off.";
+}
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("handoff", {
@@ -15,6 +36,26 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) {
 				ctx.ui.notify("handoff requires interactive mode", "error");
+				return;
+			}
+
+			if (ctx.isIdle && !ctx.isIdle()) {
+				ctx.ui.notify(
+					"Wait for the current response to finish before running /handoff",
+					"warning",
+				);
+				return;
+			}
+
+			const initialBranch = ctx.sessionManager.getBranch?.() ?? [];
+			const hasConversation = initialBranch.some(
+				(entry) =>
+					entry.type === "message" ||
+					entry.type === "compaction" ||
+					entry.type === "branch_summary",
+			);
+			if (!hasConversation) {
+				ctx.ui.notify("No conversation to hand off", "warning");
 				return;
 			}
 
@@ -34,16 +75,27 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// Step 1: Subscribe before sending so synchronous settles cannot race.
+			let unsubSettled = () => {};
 			const settledPromise = new Promise<{ aborted: boolean }>((resolve) => {
-				const unsub = pi.on("agent_settled", async (event) => {
-					unsub();
+				unsubSettled = pi.on("agent_settled", async (event) => {
+					unsubSettled();
 					resolve({ aborted: Boolean(event?.aborted) });
 				});
 			});
 
-			pi.sendUserMessage(
-				"Write a HANDOFF.md for this session. Be thorough — it will be used to begin a fresh session.",
-			);
+			try {
+				pi.sendUserMessage(
+					buildHandoffWritePrompt({
+						goal,
+						hasExisting: prevContent !== null,
+					}),
+				);
+			} catch (err) {
+				unsubSettled();
+				const detail = err instanceof Error ? `: ${err.message}` : "";
+				ctx.ui.notify(`Handoff failed to start${detail}`, "error");
+				return;
+			}
 
 			// Step 2: Wait for the model to finish
 			const settled = await settledPromise;
@@ -96,21 +148,30 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Step 4: New session — pre-fill editor (pi is stale after replacement,
-			// so we can't sendUserMessage — just set editor text for one Enter)
+			// Step 4: New session — submit the read prompt directly via the
+			// replacement session context (outer `pi` is stale after replacement).
 			const currentSessionFile = ctx.sessionManager.getSessionFile();
-			const readPrompt = `Read HANDOFF.md in the current directory. It contains the full context from the previous session. Continue from where we left off.${goal ? ` Focus on: ${goal}` : ""}`;
+			const readPrompt = buildHandoffReadPrompt(goal);
 
-			await ctx.newSession({
+			const newSessionResult = await ctx.newSession({
 				parentSession: currentSessionFile,
 				withSession: async (replacementCtx) => {
-					replacementCtx.ui.setEditorText(readPrompt);
-					replacementCtx.ui.notify(
-						"HANDOFF.md ready — press Enter to continue",
-						"info",
-					);
+					try {
+						await replacementCtx.sendUserMessage(readPrompt);
+					} catch (err) {
+						replacementCtx.ui.setEditorText(readPrompt);
+						const detail = err instanceof Error ? `: ${err.message}` : "";
+						replacementCtx.ui.notify(
+							`Handoff prompt failed to submit${detail} — press Enter to retry`,
+							"error",
+						);
+					}
 				},
 			});
+
+			if (newSessionResult?.cancelled) {
+				ctx.ui.notify("New session cancelled", "info");
+			}
 		},
 	});
 }

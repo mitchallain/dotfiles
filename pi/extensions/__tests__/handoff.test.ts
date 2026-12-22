@@ -4,17 +4,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import handoffExtension from "../handoff.ts";
+import handoffExtension, {
+	buildHandoffReadPrompt,
+	buildHandoffWritePrompt,
+} from "../handoff.ts";
 
 function makeHarness(opts: {
 	cwd: string;
-	onSend: (settle: (event?: { aborted?: boolean }) => Promise<void>) => void;
+	onSend?: (settle: (event?: { aborted?: boolean }) => Promise<void>) => void;
 	stopReason?: string;
+	branch?: any[];
+	isIdle?: boolean;
+	sendThrows?: Error;
+	replacementSendThrows?: Error;
+	newSessionCancelled?: boolean;
 }) {
 	let commandHandler: any;
 	const settledListeners = new Set<(event: any) => Promise<void>>();
 	const notices: Array<{ msg: string; level: string }> = [];
 	const editorTexts: string[] = [];
+	const sentUserMessages: string[] = [];
+	const replacementSentUserMessages: string[] = [];
 	let newSessionCalls = 0;
 
 	const settle = async (event: { aborted?: boolean } = {}) => {
@@ -34,14 +44,19 @@ function makeHarness(opts: {
 			}
 			return () => {};
 		},
-		sendUserMessage() {
-			queueMicrotask(() => opts.onSend(settle));
+		sendUserMessage(msg: string) {
+			if (opts.sendThrows) {
+				throw opts.sendThrows;
+			}
+			sentUserMessages.push(msg);
+			queueMicrotask(() => opts.onSend?.(settle));
 		},
 	} as any);
 
 	const ctx = {
 		cwd: opts.cwd,
 		hasUI: true,
+		isIdle: () => opts.isIdle ?? true,
 		ui: {
 			notify(msg: string, level: string) {
 				notices.push({ msg, level });
@@ -53,13 +68,26 @@ function makeHarness(opts: {
 		sessionManager: {
 			getSessionFile: () => "/tmp/prev-session.jsonl",
 			getBranch: () =>
-				opts.stopReason
+				opts.branch ??
+				(opts.stopReason
 					? [{ type: "message", message: { role: "assistant", stopReason: opts.stopReason } }]
-					: [],
+					: []),
 		},
 		async newSession({ withSession }: any) {
 			newSessionCalls += 1;
-			await withSession(ctx);
+			if (opts.newSessionCancelled) {
+				return { cancelled: true };
+			}
+			const replacementCtx = {
+				...ctx,
+				async sendUserMessage(msg: string) {
+					if (opts.replacementSendThrows) {
+						throw opts.replacementSendThrows;
+					}
+					replacementSentUserMessages.push(msg);
+				},
+			};
+			await withSession(replacementCtx);
 			return { cancelled: false };
 		},
 	};
@@ -68,11 +96,14 @@ function makeHarness(opts: {
 		run: (args = "") => commandHandler(args, ctx),
 		notices,
 		editorTexts,
+		sentUserMessages,
+		replacementSentUserMessages,
 		getNewSessionCalls: () => newSessionCalls,
+		getSettledListenerCount: () => settledListeners.size,
 	};
 }
 
-test("/handoff succeeds when HANDOFF.md is freshly created or updated", async () => {
+test("/handoff passes <goal> and existing-file context to both outgoing and incoming prompts", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-handoff-test-"));
 	try {
 		const h1 = makeHarness({
@@ -85,9 +116,18 @@ test("/handoff succeeds when HANDOFF.md is freshly created or updated", async ()
 		});
 		await h1.run("ship item 12");
 		assert.equal(h1.getNewSessionCalls(), 1);
-		assert.ok(h1.editorTexts[0]?.includes("Focus on: ship item 12"));
+		assert.equal(h1.sentUserMessages.length, 1);
+		assert.ok(h1.sentUserMessages[0]?.startsWith("Write HANDOFF.md"));
+		assert.ok(h1.sentUserMessages[0]?.includes('The next session\'s goal will be: "ship item 12"'));
+		assert.ok(h1.sentUserMessages[0]?.includes("without asking for confirmation"));
+		assert.equal(
+			h1.replacementSentUserMessages[0],
+			"Read HANDOFF.md in the current directory for context from the previous session, then focus on: ship item 12",
+		);
+		assert.ok(!h1.replacementSentUserMessages[0]?.includes("Continue from where we left off."));
+		assert.equal(h1.editorTexts.length, 0);
 
-		// Updating an existing HANDOFF.md also succeeds.
+		// Updating an existing HANDOFF.md without a goal switches to Update + Continue wording.
 		const h2 = makeHarness({
 			cwd: dir,
 			stopReason: "stop",
@@ -98,6 +138,13 @@ test("/handoff succeeds when HANDOFF.md is freshly created or updated", async ()
 		});
 		await h2.run("");
 		assert.equal(h2.getNewSessionCalls(), 1);
+		assert.equal(h2.sentUserMessages.length, 1);
+		assert.ok(h2.sentUserMessages[0]?.startsWith("Update HANDOFF.md"));
+		assert.equal(
+			h2.replacementSentUserMessages[0],
+			"Read HANDOFF.md in the current directory. It contains the full context from the previous session. Continue from where we left off.",
+		);
+		assert.equal(h2.editorTexts.length, 0);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -147,6 +194,86 @@ test("/handoff refuses stale untouched HANDOFF.md, aborted runs, and error runs"
 		await errored.run("");
 		assert.equal(errored.getNewSessionCalls(), 0);
 		assert.ok(errored.notices.some((n) => n.level === "error"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("/handoff guards busy, empty, send-failure, and cancelled-switch states cleanly", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-handoff-guards-"));
+	try {
+		// Busy session (!isIdle)
+		const busy = makeHarness({
+			cwd: dir,
+			stopReason: "stop",
+			isIdle: false,
+		});
+		await busy.run("fix race");
+		assert.equal(busy.sentUserMessages.length, 0);
+		assert.ok(busy.notices.some((n) => n.msg.includes("Wait for the current response")));
+
+		// Empty session (no messages/compaction/branch_summary)
+		const empty = makeHarness({
+			cwd: dir,
+			branch: [{ type: "model_change" }],
+		});
+		await empty.run("");
+		assert.equal(empty.sentUserMessages.length, 0);
+		assert.ok(empty.notices.some((n) => n.msg.includes("No conversation to hand off")));
+
+		// sendUserMessage throws synchronously -> unsubscribes agent_settled listener
+		const sendErr = makeHarness({
+			cwd: dir,
+			stopReason: "stop",
+			sendThrows: new Error("streaming active"),
+		});
+		await sendErr.run("");
+		assert.equal(sendErr.getSettledListenerCount(), 0);
+		assert.ok(sendErr.notices.some((n) => n.msg.includes("Handoff failed to start: streaming active")));
+
+		// Cancelled session switch
+		const cancelledSwitch = makeHarness({
+			cwd: dir,
+			stopReason: "stop",
+			newSessionCancelled: true,
+			onSend: async (settle) => {
+				writeFileSync(join(dir, "HANDOFF.md"), "# Ready\n");
+				await settle({ aborted: false });
+			},
+		});
+		await cancelledSwitch.run("");
+		assert.equal(cancelledSwitch.getNewSessionCalls(), 1);
+		assert.ok(cancelledSwitch.notices.some((n) => n.msg.includes("New session cancelled")));
+
+		// Replacement session sendUserMessage failure -> falls back to pre-filling editor
+		const replacementErr = makeHarness({
+			cwd: dir,
+			stopReason: "stop",
+			replacementSendThrows: new Error("model unavailable"),
+			onSend: async (settle) => {
+				writeFileSync(join(dir, "HANDOFF.md"), "# Fallback ready\n");
+				await settle({ aborted: false });
+			},
+		});
+		await replacementErr.run("keep going");
+		assert.equal(replacementErr.getNewSessionCalls(), 1);
+		assert.equal(replacementErr.replacementSentUserMessages.length, 0);
+		assert.equal(
+			replacementErr.editorTexts[0],
+			"Read HANDOFF.md in the current directory for context from the previous session, then focus on: keep going",
+		);
+		assert.ok(
+			replacementErr.notices.some(
+				(n) =>
+					n.level === "error" &&
+					n.msg.includes("Handoff prompt failed to submit: model unavailable"),
+			),
+		);
+
+		// Direct prompt builders
+		assert.ok(buildHandoffWritePrompt({ goal: "", hasExisting: false }).startsWith("Write HANDOFF.md"));
+		assert.ok(buildHandoffWritePrompt({ goal: "x", hasExisting: true }).startsWith("Update HANDOFF.md"));
+		assert.ok(buildHandoffReadPrompt("x").endsWith("then focus on: x"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
