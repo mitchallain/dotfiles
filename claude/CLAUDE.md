@@ -10,3 +10,5 @@
   using available files or tools.
 - When you are uncertain, explain what information you require (access to new
   files, etc.)
+- When presenting options or clarifying questions, always state your recommended
+  option and briefly explain why.

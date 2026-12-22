@@ -6,7 +6,7 @@ Personal dotfiles repository. Keep any machine- or work-specific configuration i
 
 Linked into `$HOME` via Nix Home Manager (`~/sources/nixos-config/home/base.nix`):
 
-- `pi/` → `~/.pi/agent/` (`APPEND_SYSTEM.md`, `keybindings.json`, `pi-fff.json`, `settings.json`, `skills/`, `themes/`, and `extensions/`)
+- `pi/` → `~/.pi/agent/` (`APPEND_SYSTEM.md`, `keybindings.json`, `pi-fff.json`, `pi-stash.json`, `settings.json`, `skills/`, `themes/`, and `extensions/`)
 - `claude/CLAUDE.md` → `~/.pi/agent/CLAUDE.md` (base user instructions; can be imported via `@~/dotfiles/claude/CLAUDE.md` by layered configs)
 - `claude/skills/` → personal Claude skills (`pi/skills/` holds Pi-native skills)
 

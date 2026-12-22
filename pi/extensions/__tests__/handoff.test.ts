@@ -7,6 +7,7 @@ import test from "node:test";
 import handoffExtension, {
 	buildHandoffReadPrompt,
 	buildHandoffWritePrompt,
+	extractNextSessionPrompt,
 } from "../handoff.ts";
 
 function makeHarness(opts: {
@@ -274,6 +275,48 @@ test("/handoff guards busy, empty, send-failure, and cancelled-switch states cle
 		assert.ok(buildHandoffWritePrompt({ goal: "", hasExisting: false }).startsWith("Write HANDOFF.md"));
 		assert.ok(buildHandoffWritePrompt({ goal: "x", hasExisting: true }).startsWith("Update HANDOFF.md"));
 		assert.ok(buildHandoffReadPrompt("x").endsWith("then focus on: x"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("/handoff extracts model-authored ## Next Session Prompt from HANDOFF.md", async () => {
+	assert.equal(
+		extractNextSessionPrompt("# Handoff\n\n## Next Session Prompt\nRead HANDOFF.md and finish migrating auth.\n"),
+		"Read HANDOFF.md and finish migrating auth.",
+	);
+	assert.equal(
+		extractNextSessionPrompt(
+			"## Next Session Prompt\n```text\nRead HANDOFF.md and verify the Nix build.\n```\n## Notes\nignore me",
+		),
+		"Read HANDOFF.md and verify the Nix build.",
+	);
+	assert.equal(
+		extractNextSessionPrompt("## Next Session Prompt\n> Fix the flaky timer test next.\n"),
+		"Read HANDOFF.md in the current directory. Fix the flaky timer test next.",
+	);
+	assert.equal(extractNextSessionPrompt("## Next Session Prompt\n\n## Other\ntext"), null);
+	assert.equal(extractNextSessionPrompt("# No prompt section"), null);
+
+	const dir = mkdtempSync(join(tmpdir(), "pi-handoff-authored-"));
+	try {
+		const h = makeHarness({
+			cwd: dir,
+			stopReason: "stop",
+			onSend: async (settle) => {
+				writeFileSync(
+					join(dir, "HANDOFF.md"),
+					"# Handoff\n\n## Status\nTests pass.\n\n## Next Session Prompt\nRead HANDOFF.md and implement the retry backoff metrics.\n",
+				);
+				await settle({ aborted: false });
+			},
+		});
+		await h.run("");
+		assert.equal(h.getNewSessionCalls(), 1);
+		assert.equal(
+			h.replacementSentUserMessages[0],
+			"Read HANDOFF.md and implement the retry backoff metrics.",
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

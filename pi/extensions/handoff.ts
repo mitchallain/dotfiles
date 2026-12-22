@@ -21,10 +21,40 @@ export function buildHandoffWritePrompt(opts: {
 		? `The next session's goal will be: "${opts.goal}". Keep the full record of completed work, key decisions/gotchas, and current repo/git state, and extract especially thorough context for that goal (exact files/symbols, findings, constraints, commands, and dead ends to avoid), framing Next Steps around it.`
 		: "Be thorough — cover completed work, key decisions/gotchas, current repo/git state, and clear next steps so a fresh session can pick right up.";
 
-	return `${action} ${focusClause} Write the file directly without asking for confirmation.`;
+	return `${action} ${focusClause} End HANDOFF.md with a \`## Next Session Prompt\` section containing a concise 1-3 sentence opening prompt (mentioning HANDOFF.md) to launch the next session directly. Write the file directly without asking for confirmation.`;
 }
 
-export function buildHandoffReadPrompt(goal: string): string {
+export function extractNextSessionPrompt(handoffContent: string): string | null {
+	const headingMatch = /^#{2,3}\s+Next Session Prompt\s*$/im.exec(handoffContent);
+	if (!headingMatch) return null;
+
+	const afterHeading = handoffContent.slice(headingMatch.index + headingMatch[0].length);
+	const nextHeadingIdx = afterHeading.search(/^#{1,3}\s+/m);
+	let section = (nextHeadingIdx >= 0 ? afterHeading.slice(0, nextHeadingIdx) : afterHeading).trim();
+	if (!section) return null;
+
+	// Unwrap a single fenced code block if the model wrapped the prompt in backticks/tildes.
+	const fenceMatch = /^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n\1\s*$/.exec(section);
+	if (fenceMatch) {
+		section = fenceMatch[2].trim();
+	}
+
+	// Strip blockquote prefixes if the model formatted the prompt as a quote.
+	const lines = section.split(/\r?\n/);
+	if (lines.length > 0 && lines.every((line) => /^\s*>/.test(line) || line.trim() === "")) {
+		section = lines.map((line) => line.replace(/^\s*>\s?/, "")).join("\n").trim();
+	}
+
+	if (!section) return null;
+	if (!/\bHANDOFF\.md\b/i.test(section)) {
+		return `Read HANDOFF.md in the current directory. ${section}`;
+	}
+	return section;
+}
+
+export function buildHandoffReadPrompt(goal: string, handoffContent?: string): string {
+	const extracted = handoffContent ? extractNextSessionPrompt(handoffContent) : null;
+	if (extracted) return extracted;
 	return goal
 		? `Read HANDOFF.md in the current directory for context from the previous session, then focus on: ${goal}`
 		: "Read HANDOFF.md in the current directory. It contains the full context from the previous session. Continue from where we left off.";
@@ -151,7 +181,7 @@ export default function (pi: ExtensionAPI) {
 			// Step 4: New session — submit the read prompt directly via the
 			// replacement session context (outer `pi` is stale after replacement).
 			const currentSessionFile = ctx.sessionManager.getSessionFile();
-			const readPrompt = buildHandoffReadPrompt(goal);
+			const readPrompt = buildHandoffReadPrompt(goal, currentContent);
 
 			const newSessionResult = await ctx.newSession({
 				parentSession: currentSessionFile,

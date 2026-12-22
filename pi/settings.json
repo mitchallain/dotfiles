@@ -18,7 +18,6 @@
   "packages": [
     "npm:@ff-labs/pi-fff",
     "npm:pi-subagents",
-    "npm:pi-btw",
     "npm:@fitchmultz/pi-stash",
     "npm:pi-clear",
     "npm:@plannotator/pi-extension",
@@ -27,6 +26,9 @@
   "hideThinkingBlock": false,
   "httpIdleTimeoutMs": 960000,
   "retry": {
+    "maxRetries": 6,
+    "baseDelayMs": 3000,
+    "maxAgentDelayMs": 120000,
     "provider": {
       "timeoutMs": 3600000,
       "maxRetries": 0

@@ -72,6 +72,44 @@ export function layoutFooter(identity: string, model: string, context: string, w
 	return left ? `${left}  ${context}` : context;
 }
 
+export const CONTEXT_WARNING_TOKENS = 180_000;
+export const CONTEXT_ERROR_TOKENS = 240_000;
+
+export function getContextColor(
+	tokens: number | null | undefined,
+	percent: number | null | undefined,
+): "error" | "warning" | "muted" {
+	const p = percent ?? 0;
+	if (p > 90 || (tokens != null && tokens >= CONTEXT_ERROR_TOKENS)) return "error";
+	if (p > 70 || (tokens != null && tokens >= CONTEXT_WARNING_TOKENS)) return "warning";
+	return "muted";
+}
+
+export function normalizeExtensionStatus(key: string, raw: string): string {
+	const cleaned = singleLine(raw).trim();
+	if (!cleaned) return "";
+	if (key === "pi-stash") {
+		return cleaned.replace(/📦\s*/u, "stash: ");
+	}
+	return cleaned;
+}
+
+export function layoutStatuses(
+	statuses: ReadonlyMap<string, string> | undefined,
+	width: number,
+	colorPlain: (text: string) => string = (text) => text,
+): string {
+	if (!statuses || statuses.size === 0 || width <= 0) return "";
+	const parts: string[] = [];
+	for (const [key, raw] of statuses.entries()) {
+		const cleaned = normalizeExtensionStatus(key, raw);
+		if (!cleaned) continue;
+		parts.push(/\x1b\[/.test(cleaned) ? cleaned : colorPlain(cleaned));
+	}
+	if (parts.length === 0) return "";
+	return truncateToWidth(parts.join("  "), width, "...");
+}
+
 export default function (pi: ExtensionAPI) {
 	const userHost = `${userInfo().username}@${getHostInfo()}`;
 	const home = homedir();
@@ -102,14 +140,18 @@ export default function (pi: ExtensionAPI) {
 					const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 					const tokens = usage?.tokens;
 					const contextDisplay = `${tokens == null ? "?" : formatTokens(tokens)}/${contextWindow > 0 ? formatTokens(contextWindow) : "?"}`;
-					const percent = usage?.percent ?? 0;
-					const context = theme.fg(percent > 90 ? "error" : percent > 70 ? "warning" : "muted", contextDisplay);
+					const context = theme.fg(getContextColor(tokens, usage?.percent), contextDisplay);
 					const identity = theme.fg("muted", singleLine(`${userHost} ${pwd}${branch ? ` (${branch})` : ""}`));
 					const devshell = process.env.IN_NIX_SHELL ? "❄ " : "";
 					const modelDisplay = theme.fg("muted", singleLine(`${devshell}[${model}${thinking}]`));
 					const line = layoutFooter(identity, modelDisplay, context, width);
+					const statusLine = layoutStatuses(
+						footerData.getExtensionStatuses?.(),
+						width,
+						(text) => theme.fg("muted", text),
+					);
 
-					return [gutter + line + gutter, ""];
+					return [gutter + line + gutter, statusLine ? gutter + statusLine + gutter : ""];
 				},
 			};
 		});

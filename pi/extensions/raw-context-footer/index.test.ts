@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import extension, { formatTokens, layoutFooter } from "./index.ts";
+import extension, { formatTokens, getContextColor, layoutFooter, layoutStatuses } from "./index.ts";
 
 const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const colored = (text: string) => `\x1b[36m${text}\x1b[39m`;
@@ -45,7 +45,7 @@ test("sanitizes multi-line identity and model names", () => {
 	assert.ok(!/[\r\n\t]/.test(line));
 });
 
-function fixture() {
+function fixture(statuses?: Map<string, string>) {
 	type Footer = { render(width: number): string[]; dispose(): void };
 	const handlers = new Map<string, (_event: unknown, ctx: ExtensionContext) => void>();
 	let footer: Footer | undefined;
@@ -67,7 +67,11 @@ function fixture() {
 				footer = factory(
 					{ requestRender() { renders++; } },
 					{ fg(color: string, text: string) { colors.push(color); return colored(text); } },
-					{ getGitBranch: () => "branch", onBranchChange: () => () => { unsubscribed = true; } },
+					{
+						getGitBranch: () => "branch",
+						onBranchChange: () => () => { unsubscribed = true; },
+						...(statuses ? { getExtensionStatuses: () => statuses } : {}),
+					},
 				);
 			},
 		},
@@ -120,7 +124,7 @@ test("renders a devshell snowflake before the model without crowding out context
 	}
 });
 
-test("warns as context fills and clears warnings after usage drops", () => {
+test("warns as context fills by percent or absolute token count and clears after drop", () => {
 	const f = fixture();
 	for (const [percent, expected] of [[70, "muted"], [71, "warning"], [90, "warning"], [91, "error"], [20, "muted"]] as const) {
 		f.setUsage({ tokens: percent * 2000, contextWindow: 200000, percent });
@@ -128,6 +132,13 @@ test("warns as context fills and clears warnings after usage drops", () => {
 		f.footer.render(80);
 		assert.equal(f.colors[0], expected);
 	}
+
+	// Absolute 180k amber / 240k red thresholds trigger on 1M-context models too.
+	assert.equal(getContextColor(179_999, 18), "muted");
+	assert.equal(getContextColor(180_000, 18), "warning");
+	assert.equal(getContextColor(239_999, 24), "warning");
+	assert.equal(getContextColor(240_000, 24), "error");
+	assert.equal(getContextColor(null, null), "muted");
 });
 
 test("rerenders on model/thinking changes and cleans up the mounted footer", () => {
@@ -139,4 +150,33 @@ test("rerenders on model/thinking changes and cleans up the mounted footer", () 
 	assert.equal(f.unsubscribed, true);
 	f.emit("model_select");
 	assert.equal(f.renders, 2);
+});
+
+test("renders extension statuses on the second footer row and respects pane width", () => {
+	const statuses = new Map<string, string>();
+	const f = fixture(statuses);
+	f.setUsage({ tokens: 42000, contextWindow: 200000, percent: 21 });
+	assert.equal(f.footer.render(80)[1], "");
+
+	statuses.set("loop", "loop 2/10 · 14m/1h30m · 245k/1.0M · $1.82/$5.00");
+	for (let width = 0; width <= 160; width++) {
+		const rows = f.footer.render(width);
+		assert.ok(visibleWidth(rows[1]) <= width, `status row overflow at width ${width}`);
+	}
+	assert.equal(
+		stripAnsi(f.footer.render(120)[1]),
+		" loop 2/10 · 14m/1h30m · 245k/1.0M · $1.82/$5.00 ",
+	);
+
+	// Preserves pre-styled ANSI statuses while still sanitizing newlines and stripping pi-stash emoji
+	const styled = layoutStatuses(
+		new Map([
+			["a", colored("ok\nline")],
+			["b", "plain"],
+			["pi-stash", colored("📦 2 drafts")],
+		]),
+		80,
+		(t) => `<${t}>`,
+	);
+	assert.equal(styled, `${colored("ok line")}  <plain>  ${colored("stash: 2 drafts")}`);
 });
