@@ -82,7 +82,7 @@ test("extractAtMentionPrefix handles bare, mid-sentence, wrappers, quotes, and i
 	assert.equal(extractAtMentionPrefix("Look at (@custom)"), null);
 	assert.equal(extractAtMentionPrefix("user@example.com"), null);
 	assert.equal(extractAtMentionPrefix("npm:@ff-labs/pi-fff"), null);
-	assert.equal(extractAtMentionPrefix("git@ghe.anduril.dev:autonomy/cortex.git"), null);
+	assert.equal(extractAtMentionPrefix("git@git.example.com:org/repo.git"), null);
 	assert.equal(extractAtMentionPrefix("plain text"), null);
 });
 

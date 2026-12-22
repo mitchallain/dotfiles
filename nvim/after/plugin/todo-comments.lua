@@ -22,7 +22,7 @@ todo_comments.setup({
     },
     highlight = {
         keyword = "wide_fg",
-        -- Anduril clang-tidy requires usernames, below is vim script regex
+        -- Match TODO(username): style required by clang-tidy (vim script regex)
         -- DONE(CX):https://github.com/folke/todo-comments.nvim/issues/10
         -- SOLVED: https://github.com/folke/todo-comments.nvim/issues/332
         pattern = [[.*<((KEYWORDS)%(\(.{-1,}\))?):]],
