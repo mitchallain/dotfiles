@@ -156,9 +156,9 @@ if [ -f ~/dotfiles/secrets.sh ]; then
     . ~/dotfiles/secrets.sh
 fi
 
-# Anduril Environment Setup - Private Repo
-if [ -f ~/dotfiles/anduril-private-dotfiles/andurilrc.sh ]; then
-    . ~/dotfiles/anduril-private-dotfiles/andurilrc.sh
+# Machine- or work-specific local bash overrides (not in version control)
+if [ -f ~/.bashrc.local ]; then
+    . ~/.bashrc.local
 fi
 
 # enable programmable completion features (you don't need to enable
@@ -211,4 +211,11 @@ fi
 
 if [ -r "$HOME/.cargo/env" ]; then
     . "$HOME/.cargo/env"
+fi
+
+if [ -d "$HOME/.local/bin" ]; then
+    case ":$PATH:" in
+        *":$HOME/.local/bin:"*) ;;
+        *) export PATH="$HOME/.local/bin:$PATH" ;;
+    esac
 fi
