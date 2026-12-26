@@ -3,20 +3,41 @@ if not ok then
     return
 end
 
+local function load_notes_config()
+    local config_home = vim.env.XDG_CONFIG_HOME
+    if not config_home or config_home == "" then
+        config_home = vim.fn.expand("~/.config")
+    end
+    local path = config_home .. "/notes.json"
+    local f = io.open(path, "r")
+    if not f then
+        return {}
+    end
+    local content = f:read("*a")
+    f:close()
+    local decoded_ok, data = pcall(vim.json.decode, content)
+    if decoded_ok and type(data) == "table" then
+        return data
+    end
+    return {}
+end
+
+local cfg = load_notes_config()
+
 obsidian.setup({
     workspaces = {
         {
-            name = "work",
-            path = "~/notes",
+            name = cfg.workspace_name or "work",
+            path = cfg.vault or "~/notes",
         },
     },
     daily_notes = {
-        folder = "03-daily",
-        date_format = "%Y/%Y-%m-%d",
-        template = "00-meta/templates/daily-notes.md",
+        folder = cfg.daily_folder or "03-daily",
+        date_format = cfg.daily_date_format or "%Y/%Y-%m-%d",
+        template = cfg.daily_template or "00-meta/templates/daily-notes.md",
     },
     templates = {
-        folder = "00-meta/templates",
+        folder = cfg.templates_folder or "00-meta/templates",
         date_format = "%Y-%m-%d",
         time_format = "%H:%M",
     },

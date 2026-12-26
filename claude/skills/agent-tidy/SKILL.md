@@ -7,7 +7,7 @@ description: "Housekeeping for the agent notes knowledge graph. Re-organize note
 
 Housekeeping for the agent notes knowledge graph.
 
-**Notes root:** `/home/mallain/notes/12-agent-notes/`
+**Config:** Read `~/.config/notes.json` (respecting `$XDG_CONFIG_HOME`) to resolve `{vault}`, `{notes_root}`, and `{tasks_root}` (expand `~` to `$HOME`). If absent, default to `vault: ~/notes`, `notes_root: ~/notes/06-agent-notes`, `tasks_root: ~/notes/07-agent-tasks`. Hand-written notes elsewhere under `{vault}` are read-only.
 
 ## What This Skill Does
 
@@ -21,29 +21,30 @@ when clearly warranted.
 3. **Lint** — content-level health checks (primary)
 4. **Orphans** — find disconnected notes
 5. **Validate** — check structural health
-6. **Index** — regenerate `00-projects/_registry.md` and `01-notes/_index.md`
+6. **Index** — regenerate `_registry.md` and `_index.md`
 7. **Organize** — restructure directories, move misplaced notes (rare)
 8. **Log** — append a tidy summary to `log.md`
 
 ## Directory Structure
 
 ```
-{notes_root}/
-├── 00-projects/
-│   ├── _registry.md              # Auto-generated project index
-│   ├── {NN}-{domain}/
-│   │   └── {NN}-{area}/
-│   │       └── {NN}-{project}/
-│   │           ├── {project}.md  # Unique filename matching directory name
-│   │           └── *.md          # Research notes (unique filenames)
-├── 01-notes/
-│   ├── _index.md                 # Auto-generated content catalog
-│   ├── {topic}/
-│   │   └── *.md
+{notes_root}/                # Notes root
+├── _index.md                # Auto-generated content catalog
+├── {topic}/
 │   └── *.md
+├── *.md
+└── log.md                   # Activity log (newest entries at top)
+
+{tasks_root}/                # Tasks root
+├── _registry.md             # Auto-generated project index
+├── {NN}-{domain}/
+│   └── {NN}-{area}/
+│       └── {NN}-{project}/
+│           ├── {project}.md # Unique filename matching directory name
+│           └── *.md         # Research notes (unique filenames)
 ├── 02-archive/
-│   └── (mirrors 00-projects/ structure)
-└── log.md                        # Append-only activity log (shared)
+│   └── (mirrors root structure)
+└── log.md                   # Activity log (newest entries at top)
 ```
 
 ## Full Tidy
@@ -55,7 +56,8 @@ Confirm with the user before destructive changes (merges, moves, deletes).
 
 For each note:
 - Extract key terms from its title and content
-- Grep the vault for those terms in other notes
+- Use qmd (`mcp__plugin_qmd_qmd__query`, collection `"notes"`) with `lex`/`vec` queries
+  to find thematically related notes; fall back to Grep if unavailable
 - If another note discusses the same topic but doesn't link here, add `[[wikilink]]`
 - Link additions are safe (additive only) — apply without confirmation
 
@@ -105,7 +107,7 @@ knowledge gaps are suggestions only.
 
 Regenerate both indexes by scanning the filesystem:
 
-**`00-projects/_registry.md`** — project registry:
+**`{tasks_root}/_registry.md`** — project registry:
 
 ```markdown
 # Project Registry
@@ -122,7 +124,7 @@ Regenerate both indexes by scanning the filesystem:
 Read each project's frontmatter for status/priority. Count `[x]` vs `[ ]` lines
 for progress.
 
-**`01-notes/_index.md`** — notes content catalog:
+**`{notes_root}/_index.md`** — notes content catalog:
 
 ```markdown
 # Notes Index
@@ -132,7 +134,7 @@ for progress.
 - [[{note-name}]] — one-line summary from the note's title or content
 ```
 
-Scan all `.md` files in `01-notes/`, grouped by topic directory. Each entry gets
+Scan all `.md` files in `{notes_root}/`, grouped by topic directory. Each entry gets
 a wikilink and a one-line summary. Top-level notes go under `## general`.
 Entries sorted alphabetically within each topic section.
 
@@ -151,7 +153,8 @@ fine; it will grow over time. Focus on genuine issues:
 
 ### 8. Log
 
-After completing a tidy pass, append a summary to `{notes_root}/log.md`:
+After completing a tidy pass, prepend a summary to both `log.md` files (directly
+after the `# Activity Log` header line — newest entries go at the top):
 
 ```markdown
 ## [2026-04-06] tidy | Full sweep
@@ -165,7 +168,7 @@ See `/agent-notes` for full `log.md` format specification. Create
 
 ## Permissions
 
-- **Read:** any file under `/home/mallain/notes/`
-- **Write:** only within the notes root
-- **May move and delete files** within the notes root
+- **Read:** any file under `{vault}`
+- **Write:** only within `{notes_root}` and `{tasks_root}`
+- **May move and delete files** within the writable roots
 - **Always confirm** before merging or deleting notes
