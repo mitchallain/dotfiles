@@ -91,6 +91,122 @@ get_notification_icon() {
   esac
 }
 
+# Walk the process tree to find an attached TTY
+# Returns the TTY path (e.g. /dev/pts/0), or returns 1 if none found
+find_active_tty() {
+  local pid=$$
+  for _ in 1 2 3 4 5; do
+    pid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
+    [ -z "$pid" ] && return 1
+    local tty
+    tty=$(ps -p "$pid" -o tty= 2>/dev/null | tr -d ' ')
+    if [ -n "$tty" ] && [ "$tty" != "?" ] && [ -c "/dev/$tty" ]; then
+      echo "/dev/$tty"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Strip control characters and OSC field delimiters from notification text
+sanitize_osc_field() {
+  printf '%s' "$1" | tr '\r\n\t;' '    ' | tr -d '\000-\037\177'
+}
+
+# Return 0 when running in a remote session (SSH/ET), including via live tmux env
+is_remote_session() {
+  if [ -n "${SSH_TTY:-}${SSH_CONNECTION:-}${SSH_CLIENT:-}${ET_VERSION:-}" ]; then
+    return 0
+  fi
+  if [ -n "${TMUX:-}" ]; then
+    local tmux_env
+    tmux_env=$(tmux show-environment 2>/dev/null || true)
+    if printf '%s\n' "$tmux_env" | grep -qE '^(SSH_TTY|SSH_CONNECTION|SSH_CLIENT|ET_VERSION)=.+'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Return 0 when notifications should be sent via OSC 777 (Ghostty/WezTerm/iTerm or remote)
+use_osc777_notifications() {
+  if is_remote_session; then
+    return 0
+  fi
+  if [ -n "${GHOSTTY_RESOURCES_DIR:-}${ITERM_SESSION_ID:-}${WEZTERM_PANE:-}" ]; then
+    return 0
+  fi
+  case "${TERM_PROGRAM:-}" in
+    ghostty|iTerm.app|WezTerm) return 0 ;;
+  esac
+  case "${TERM:-}" in
+    xterm-ghostty*|wezterm*|rxvt-unicode*) return 0 ;;
+  esac
+  if [ -n "${TMUX:-}" ]; then
+    local tmux_env client_terms
+    tmux_env=$(tmux show-environment 2>/dev/null || true)
+    if printf '%s\n' "$tmux_env" | grep -qE '^(GHOSTTY_RESOURCES_DIR|ITERM_SESSION_ID|WEZTERM_PANE)=.+'; then
+      return 0
+    fi
+    client_terms=$(tmux list-clients -F '#{client_termname}' 2>/dev/null || true)
+    if printf '%s\n' "$client_terms" | grep -qE '^(xterm-ghostty|wezterm|rxvt-unicode)'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Send a notification via OSC 777 (remote or OSC-777-capable terminal) or notify-send (local desktop)
+# Args: $1 = title, $2 = message, $3 = notification_type (optional), $4 = debug_log (optional)
+send_notification() {
+  local title="$1"
+  local message="$2"
+  local notification_type="${3:-}"
+  local debug_log="${4:-}"
+
+  if use_osc777_notifications; then
+    local safe_title safe_message sent=0
+    safe_title=$(sanitize_osc_field "$title")
+    safe_message=$(sanitize_osc_field "$message")
+
+    if [ -n "${TMUX:-}" ]; then
+      local client_tty
+      while IFS= read -r client_tty; do
+        if [ -n "$client_tty" ] && [ -w "$client_tty" ]; then
+          log_debug "$debug_log" "Sending OSC 777 to tmux client: $client_tty"
+          if printf '\e]777;notify;%s;%s\a' "$safe_title" "$safe_message" > "$client_tty" 2>/dev/null; then
+            sent=1
+          fi
+        fi
+      done < <(tmux list-clients -F '#{client_tty}' 2>/dev/null)
+      # Also flash in tmux status bar for when the terminal is focused
+      tmux display-message "$safe_title: $safe_message" 2>/dev/null || true
+      if [ "$sent" -eq 1 ] || is_remote_session; then
+        return 0
+      fi
+    else
+      local tty_path
+      tty_path=$(find_active_tty)
+      if [ -n "$tty_path" ] && [ -w "$tty_path" ]; then
+        log_debug "$debug_log" "TTY found: $tty_path, sending OSC 777 notification"
+        if printf '\e]777;notify;%s;%s\a' "$safe_title" "$safe_message" > "$tty_path" 2>/dev/null; then
+          return 0
+        fi
+      fi
+      if is_remote_session; then
+        return 0
+      fi
+    fi
+  fi
+
+  if command -v notify-send >/dev/null 2>&1; then
+    local icon
+    icon=$(get_notification_icon "$notification_type")
+    log_debug "$debug_log" "Sending desktop notification via notify-send"
+    notify-send "$title" "$message" --icon="$icon" --expire-time="$NOTIFICATION_EXPIRE_TIME"
+  fi
+}
+
 # Default notification expire time in milliseconds
 # 10 seconds = 10000ms
 NOTIFICATION_EXPIRE_TIME=10000

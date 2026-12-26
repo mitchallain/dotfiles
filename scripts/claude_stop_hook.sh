@@ -58,7 +58,6 @@ if [ -n "$tmux_info" ]; then
   notification_message="$notification_message ($tmux_info)"
 fi
 
-icon=$(get_notification_icon "success")
-notify-send "$notification_title" "$notification_message" --icon="$icon" --expire-time="$NOTIFICATION_EXPIRE_TIME"
+send_notification "$notification_title" "$notification_message" "success" "$debug_log"
 
 exit 0

@@ -33,8 +33,6 @@ if [ -n "$tmux_info" ]; then
   log_debug "$debug_log" "Tmux info: $tmux_info"
 fi
 
-# Get appropriate icon and send the notification
-icon=$(get_notification_icon "$notification_type")
-notify-send "$title" "$message" --icon="$icon" --expire-time="$NOTIFICATION_EXPIRE_TIME"
+send_notification "$title" "$message" "$notification_type" "$debug_log"
 
 exit 0
