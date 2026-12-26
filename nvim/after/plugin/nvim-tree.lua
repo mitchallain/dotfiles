@@ -109,7 +109,7 @@ nvim_tree.setup({
   -- Tab integration
   tab = {
     sync = {
-      open = true,
+      open = false,
       close = true,
     },
   },

@@ -1,5 +1,7 @@
 #!/bin/bash
 
+alias nixrebuild='nixos-rebuild switch --flake /home/mallain/dev/nixos-config --sudo'
+
 export DEBUGINFOD_URLS="http://127.0.0.1:1949"
 
 # NOTE: leaving this for posterity, but now using systemctl service

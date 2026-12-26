@@ -219,3 +219,7 @@ if [ -d "$HOME/.local/bin" ]; then
         *) export PATH="$HOME/.local/bin:$PATH" ;;
     esac
 fi
+
+# 2026-06-27 they broke tmux scrollback again
+# https://github.com/anthropics/claude-code/issues/42670
+export CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1
