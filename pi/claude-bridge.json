@@ -1,0 +1,6 @@
+{
+  "provider": {
+    "strictMcpConfig": true,
+    "pathToClaudeCodeExecutable": "/etc/profiles/per-user/mallain/bin/claude"
+  }
+}

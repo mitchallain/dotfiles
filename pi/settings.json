@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.5.0",
+  "lastChangelogVersion": "1.10.0",
   "enableInstallTelemetry": false,
   "npmCommand": [
     "nix",
@@ -7,6 +7,9 @@
     "nixpkgs#nodejs",
     "--command",
     "npm"
+  ],
+  "extensions": [
+    "~/sources/agent-queue/pi/extension.ts"
   ],
   "skills": [
     "~/.claude/skills"
@@ -21,7 +24,9 @@
     "npm:@fitchmultz/pi-stash",
     "npm:pi-clear",
     "npm:@plannotator/pi-extension",
-    "npm:pi-scheduler"
+    "npm:pi-scheduler",
+    "npm:pi-claude-bridge",
+    "npm:pi-browser-use"
   ],
   "hideThinkingBlock": false,
   "httpIdleTimeoutMs": 960000,
@@ -33,5 +38,19 @@
       "timeoutMs": 3600000,
       "maxRetries": 0
     }
+  },
+  "defaultTools": [
+    "+codemode"
+  ],
+  "pi-browser-use": {
+    "mode": "persistent",
+    "headed": true,
+    "executablePath": "${CHROME_PATH:-/run/current-system/sw/bin/google-chrome}"
+  },
+  "defaultProvider": "claude-bridge",
+  "defaultModel": "claude-opus-5-5",
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.91.0",
+    "{\"source\":\"npm:@fitchmultz/pi-stash\",\"scope\":\"user\"}": "0.4.17"
   }
 }
