@@ -1,13 +1,13 @@
 /**
- * Context-aware session relay loop extension (`/loop`).
+ * Context-aware session relay loop extension (`/loopi`).
  *
  * Automates clean, disk-backed session wrap-up and fresh-session handoffs via
  * `ctx.newSession({ setup, withSession })`, with two-stage context awareness
  * (`--wrap-at`) and outer safety caps (`--max`, `--max-time`, `--max-tokens`, `--max-cost`).
  *
  * Usage:
- *   /loop <goal> [--max 10] [--max-time 90m] [--max-tokens N] [--max-cost USD] [--wrap-at 160k] [--retries 2] [--no-commit]
- *   /loop status | pause | resume [note] | stop
+ *   /loopi <goal> [--max 10] [--max-time 90m] [--max-tokens N] [--max-cost USD] [--wrap-at 160k] [--retries 2] [--no-commit]
+ *   /loopi status | pause | resume [note] | stop
  */
 
 import { randomUUID } from "node:crypto";
@@ -27,7 +27,7 @@ import {
 	evaluateLegChecks,
 	evaluateTurnBudgets,
 	extractMessageUsage,
-	formatCost,
+	formatCostSuffix,
 	formatDuration,
 	formatLoopStatus,
 	formatTokens,
@@ -35,11 +35,15 @@ import {
 	getElapsedMs,
 	LOOP_ENTRY_TYPE,
 	LOOP_SIGNAL_TOOL,
+	type LoopModelRef,
 	type LoopSignal,
 	type LoopState,
 	parseLoopArgs,
 	restoreLoopStateFromBranch,
 } from "./core.ts";
+
+/** Command name. Must not collide with other extensions (pi-scheduler owns `/loop`); the extension sends itself `/<LOOP_COMMAND> _settle`. */
+const LOOP_COMMAND = "loopi";
 
 const STATUS_TICK_MS = 15_000;
 
@@ -271,7 +275,59 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", (_event, ctx) => {
+	function captureModel(ctx: ExtensionContext): LoopModelRef | undefined {
+		const m = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+		if (typeof m?.provider === "string" && typeof m?.id === "string" && m.provider && m.id) {
+			return { provider: m.provider, id: m.id };
+		}
+		return undefined;
+	}
+
+	/** True when the model declares all-zero prices (e.g. subscription bridges), so turn costs stay $0. */
+	function isModelUnpriced(ctx: ExtensionContext): boolean {
+		const cost = ctx.model?.cost;
+		return cost != null && !(cost.input > 0 || cost.output > 0 || cost.cacheRead > 0 || cost.cacheWrite > 0);
+	}
+
+	function captureThinkingLevel(): string | undefined {
+		if (typeof pi.getThinkingLevel !== "function") return undefined;
+		const level = pi.getThinkingLevel();
+		return typeof level === "string" && level ? level : undefined;
+	}
+
+	async function restoreModelAndThinking(ctx: ExtensionContext, loopState: LoopState): Promise<void> {
+		if (loopState.model && typeof pi.setModel === "function") {
+			const current = captureModel(ctx);
+			const alreadyMatches =
+				current?.provider === loopState.model.provider && current?.id === loopState.model.id;
+			if (!alreadyMatches) {
+				const target = ctx.modelRegistry?.find?.(loopState.model.provider, loopState.model.id);
+				if (target) {
+					const ok = await pi.setModel(target);
+					if (!ok && ctx.hasUI) {
+						ctx.ui.notify(
+							`Loop handoff: failed to restore model ${loopState.model.provider}/${loopState.model.id} (missing credentials?); continuing with current model.`,
+							"warning",
+						);
+					}
+				} else if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Loop handoff: model ${loopState.model.provider}/${loopState.model.id} not found; continuing with current model.`,
+						"warning",
+					);
+				}
+			}
+		}
+
+		if (loopState.thinkingLevel && typeof pi.setThinkingLevel === "function") {
+			const currentLevel = captureThinkingLevel();
+			if (currentLevel !== loopState.thinkingLevel) {
+				pi.setThinkingLevel(loopState.thinkingLevel as any);
+			}
+		}
+	}
+
+	pi.on("session_start", async (event, ctx) => {
 		currentCtx = ctx;
 		lastSignal = null;
 		abortedByGraceReason = null;
@@ -280,6 +336,10 @@ export default function loopExtension(pi: ExtensionAPI): void {
 
 		state = restoreLoopStateFromBranch(ctx.sessionManager.getBranch?.() ?? []);
 		if (state?.status === "running") {
+			const reason = (event as { reason?: string } | undefined)?.reason;
+			if (reason === "new") {
+				await restoreModelAndThinking(ctx, state);
+			}
 			activateRuntime(ctx);
 		} else if (state?.status === "paused") {
 			deactivateRuntime(ctx);
@@ -336,7 +396,8 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		if (
 			decision.action === "heads_up" ||
 			decision.action === "wrap_context" ||
-			decision.action === "wrap_budget"
+			decision.action === "wrap_budget" ||
+			decision.action === "grace_warning"
 		) {
 			nextEntries.push({
 				type: "custom_message",
@@ -363,22 +424,25 @@ export default function loopExtension(pi: ExtensionAPI): void {
 
 		const lastStopReason = getLastAssistantStopReason(ctx);
 		if (event?.aborted || lastStopReason === "aborted") {
-			pauseLoop(ctx, "Aborted by user (Esc). Run /loop resume or /loop stop.", "info");
+			pauseLoop(ctx, "Aborted by user (Esc). Run /loopi resume or /loopi stop.", "info");
 			return;
 		}
 
 		if (lastStopReason === "error") {
-			pauseLoop(ctx, "Model returned an error. Run /loop resume when ready.", "warning");
+			pauseLoop(ctx, "Model returned an error. Run /loopi resume when ready.", "warning");
 			return;
 		}
 
 		if (state.pauseRequested) {
-			pauseLoop(ctx, "Paused by user (/loop pause).", "info");
+			pauseLoop(ctx, "Paused by user (/loopi pause).", "info");
 			return;
 		}
 
 		awaitingSettleCommand = true;
-		pi.sendUserMessage("/loop _settle", { expandPromptTemplates: true });
+		// The command is `/loopi`, not `/loop`: pi-scheduler also registers `/loop`, and pi then
+		// suffixes both (`/loop:1`, `/loop:2`), so a self-sent `/loop _settle` matched no command,
+		// reached the model as text, and stalled the relay.
+		pi.sendUserMessage(`/${LOOP_COMMAND} _settle`, { expandPromptTemplates: true });
 	});
 
 	async function handleSettle(ctx: ExtensionCommandContext): Promise<void> {
@@ -430,7 +494,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		const summaryTail = `${state.leg} session(s) · ${formatDuration(getElapsedMs(state, Date.now()))} · ${formatTokens(state.totalTokens)} (${formatCost(state.totalCost)})`;
+		const summaryTail = `${state.leg} session(s) · ${formatDuration(getElapsedMs(state, Date.now()))} · ${formatTokens(state.totalTokens)} new tokens${formatCostSuffix(state.totalCost)}`;
 
 		if (checkMode === "done") {
 			state = { ...state, status: "completed", pauseRequested: false, pauseReason: undefined };
@@ -454,6 +518,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		const nextState: LoopState = {
 			...state,
 			leg: state.leg + 1,
+			handoffTracked: git.handoffTracked,
 			legStartSha: git.headSha,
 			handoffPrevMtimeMs: snap.mtimeMs,
 			handoffPrevContent: snap.content,
@@ -466,6 +531,8 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			pauseRequested: false,
 			pauseReason: undefined,
 			lastCountedMessageEntryId: undefined,
+			model: captureModel(ctx) ?? state.model,
+			thinkingLevel: captureThinkingLevel() ?? state.thinkingLevel,
 		};
 
 		const kickoff = buildLegPrompt(nextState, {
@@ -502,8 +569,8 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	pi.registerCommand("loop", {
-		description: "Run a context-aware multi-session relay loop (/loop <goal> [flags] | status | pause | resume | stop)",
+	pi.registerCommand(LOOP_COMMAND, {
+		description: "Run a context-aware multi-session relay loop (/loopi <goal> [flags] | status | pause | resume | stop)",
 		getArgumentCompletions(prefix: string): AutocompleteItem[] | null {
 			const trimmed = prefix.trimStart();
 			const subcommands: AutocompleteItem[] = [
@@ -515,7 +582,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			const flags: AutocompleteItem[] = [
 				{ value: "--max ", label: "--max <N> — max sessions (default 10)" },
 				{ value: "--max-time ", label: "--max-time <dur> — wall-clock budget (default 90m)" },
-				{ value: "--max-tokens ", label: "--max-tokens <N> — cumulative token budget" },
+				{ value: "--max-tokens ", label: "--max-tokens <N> — cumulative new-token budget (excl. cache reads)" },
 				{ value: "--max-cost ", label: "--max-cost <USD> — cumulative cost budget" },
 				{ value: "--wrap-at ", label: "--wrap-at <N|%> — context wrap-up threshold (default 160k)" },
 				{ value: "--retries ", label: "--retries <N> — post-session check retries (default 2)" },
@@ -582,7 +649,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 						"info",
 					);
 				} else {
-					pauseLoop(ctx, "Paused by user (/loop pause).", "info");
+					pauseLoop(ctx, "Paused by user (/loopi pause).", "info");
 				}
 				return;
 			}
@@ -612,7 +679,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				if (ctx.isIdle && !ctx.isIdle()) {
-					ctx.ui.notify("Wait for the current response to finish before running /loop resume.", "warning");
+					ctx.ui.notify("Wait for the current response to finish before running /loopi resume.", "warning");
 					return;
 				}
 				const now = Date.now();
@@ -638,16 +705,16 @@ export default function loopExtension(pi: ExtensionAPI): void {
 
 			// parsed.kind === "start"
 			if (!ctx.hasUI) {
-				ctx.ui.notify("/loop requires interactive mode.", "error");
+				ctx.ui.notify("/loopi requires interactive mode.", "error");
 				return;
 			}
 			if (ctx.isIdle && !ctx.isIdle()) {
-				ctx.ui.notify("Wait for the current response to finish before starting /loop.", "warning");
+				ctx.ui.notify("Wait for the current response to finish before starting /loopi.", "warning");
 				return;
 			}
 			if (state && (state.status === "running" || state.status === "paused")) {
 				ctx.ui.notify(
-					`A loop is already ${state.status} in this session. Use /loop resume or /loop stop first.`,
+					`A loop is already ${state.status} in this session. Use /loopi resume or /loopi stop first.`,
 					"warning",
 				);
 				return;
@@ -658,6 +725,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 				inGitRepo: git.inGitRepo,
 				baseSha: git.headSha,
 				dirtyTrackedCount: git.trackedDirtyFiles.length,
+				modelUnpriced: isModelUnpriced(ctx),
 			});
 
 			const confirmed = await ctx.ui.confirm("Start loop?", summary);
@@ -688,6 +756,8 @@ export default function loopExtension(pi: ExtensionAPI): void {
 				wrapGraceTurns: 0,
 				legWrapReason: null,
 				pauseRequested: false,
+				model: captureModel(ctx),
+				thinkingLevel: captureThinkingLevel(),
 			};
 			lastSignal = null;
 			abortedByGraceReason = null;

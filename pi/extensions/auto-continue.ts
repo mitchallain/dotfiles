@@ -11,7 +11,7 @@
  * - Max 3 consecutive auto-continues per real user turn
  * - Never triggers on aborted runs, safety/invalid_prompt blocks, auth failures,
  *   or non-transient 4xx errors
- * - Skips when `/loop` owns the active session so loop settle/pause logic stays deterministic
+ * - Skips when `/loopi` owns the active session so loop settle/pause logic stays deterministic
  */
 
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";

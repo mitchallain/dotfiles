@@ -5,6 +5,30 @@ plugins. The global extension is already linked into `~/.pi/agent/extensions/`.
 Run `/reload`, then type `/skill:` to browse; for example,
 `/skill:frontend-design`.
 
+## User-level skill discovery
+
+Pi automatically discovers `~/.agents/skills/`. We also load personal Claude
+skills through the `skills` field in [pi/settings.json](../../settings.json),
+not through this extension:
+
+```json
+{
+  "skills": [
+    "~/.claude/skills",
+    "!~/.claude/skills/synced/**",
+    "!~/.claude/skills/plannotator*/**"
+  ]
+}
+```
+
+Plannotator installs skills in both directories. The last pattern excludes its
+Claude copies so Pi loads the agent-native versions instead. The Claude versions
+can contain Claude-specific syntax, such as inline shell commands.
+
+For new collision warnings, compare the two `SKILL.md` paths Pi reports. If the
+same tool installed both versions, add a narrow `!` pattern for the Claude
+copies and run `/reload`. Keep both installations intact.
+
 ## Installed plugins
 
 - Reads `~/.claude/plugins/installed_plugins.json` (registry version 2) and the

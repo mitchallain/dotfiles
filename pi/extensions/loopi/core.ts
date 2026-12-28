@@ -16,9 +16,11 @@ export const DEFAULT_WRAP_AT: WrapAtSpec = { kind: "tokens", value: 160_000 };
 export const DEFAULT_RETRIES = 2;
 
 export const HEADS_UP_RATIO = 0.75;
-export const CONTEXT_GRACE_TURNS = 5;
-export const CONTEXT_GRACE_EXTRA_TOKENS = 40_000;
-export const OUTER_GRACE_TURNS = 3;
+export const CONTEXT_GRACE_TURNS = 12;
+export const CONTEXT_GRACE_EXTRA_TOKENS = 60_000;
+export const CONTEXT_GRACE_FINAL_WARN_REMAINING = 2;
+export const OUTER_GRACE_TURNS = 6;
+export const OUTER_GRACE_FINAL_WARN_REMAINING = 2;
 
 export type WrapAtSpec =
 	| { kind: "tokens"; value: number }
@@ -40,6 +42,11 @@ export type LoopStatus = "running" | "paused" | "completed" | "stopped";
 export interface LoopSignal {
 	status: "done" | "pause";
 	reason?: string;
+}
+
+export interface LoopModelRef {
+	provider: string;
+	id: string;
 }
 
 export interface LoopState {
@@ -67,6 +74,8 @@ export interface LoopState {
 	pauseRequested: boolean;
 	pauseReason?: string;
 	lastCountedMessageEntryId?: string;
+	model?: LoopModelRef;
+	thinkingLevel?: string;
 }
 
 export type ParsedLoopCommand =
@@ -321,7 +330,7 @@ export function parseLoopArgs(raw: string): ParsedLoopCommand {
 
 	const goal = goalParts.join(" ").trim();
 	if (!goal) {
-		return { kind: "error", message: "Missing loop goal. Usage: /loop <goal> [flags]" };
+		return { kind: "error", message: "Missing loop goal. Usage: /loopi <goal> [flags]" };
 	}
 
 	return {
@@ -350,6 +359,11 @@ export function formatTokens(count: number): string {
 
 export function formatCost(usd: number): string {
 	return `$${Math.max(0, usd).toFixed(2)}`;
+}
+
+/** ` ($1.82)`, or empty when nothing was billed (e.g. providers that report no pricing). */
+export function formatCostSuffix(usd: number): string {
+	return usd > 0 ? ` (${formatCost(usd)})` : "";
 }
 
 export function formatDuration(ms: number): string {
@@ -390,15 +404,13 @@ export function formatLoopStatus(state: LoopState, nowMs: number): string {
 
 	const tokensSeg =
 		state.config.maxTokens != null
-			? `${formatTokens(state.totalTokens)}/${formatTokens(state.config.maxTokens)}`
-			: formatTokens(state.totalTokens);
+			? `${formatTokens(state.totalTokens)}/${formatTokens(state.config.maxTokens)} new`
+			: `${formatTokens(state.totalTokens)} new`;
 
-	const costSeg =
+	const spendSeg =
 		state.config.maxCost != null
-			? `${formatCost(state.totalCost)}/${formatCost(state.config.maxCost)}`
-			: formatCost(state.totalCost);
-
-	const spendSeg = state.config.maxCost != null ? `${tokensSeg} · ${costSeg}` : `${tokensSeg} (${costSeg})`;
+			? `${tokensSeg} · ${formatCost(state.totalCost)}/${formatCost(state.config.maxCost)}`
+			: `${tokensSeg}${formatCostSuffix(state.totalCost)}`;
 
 	return `${prefix} · ${timeSeg} · ${spendSeg}`;
 }
@@ -414,6 +426,11 @@ export interface AssistantUsageDelta {
 	cost: number;
 }
 
+/**
+ * Per-turn spend. `tokens` counts new tokens only (input + output + cache writes): every tool turn
+ * re-reads the whole conversation from cache, so summing `totalTokens` across turns would count the
+ * same context once per request. Falls back to `totalTokens` when there is no breakdown.
+ */
 export function extractMessageUsage(message: unknown): AssistantUsageDelta {
 	const msg = message as {
 		role?: unknown;
@@ -431,8 +448,9 @@ export function extractMessageUsage(message: unknown): AssistantUsageDelta {
 	}
 	const u = msg.usage;
 	const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
-	const sum = num(u.input) + num(u.output) + num(u.cacheRead) + num(u.cacheWrite);
-	const tokens = num(u.totalTokens) || sum;
+	const fresh = num(u.input) + num(u.output) + num(u.cacheWrite);
+	const hasBreakdown = fresh > 0 || num(u.cacheRead) > 0;
+	const tokens = hasBreakdown ? fresh : num(u.totalTokens);
 	const cost = num(u.cost?.total);
 	return { tokens, cost };
 }
@@ -442,6 +460,7 @@ export type TurnBudgetAction =
 	| { action: "heads_up"; message: string }
 	| { action: "wrap_context"; message: string }
 	| { action: "wrap_budget"; message: string; reason: string }
+	| { action: "grace_warning"; message: string; remainingTurns: number }
 	| { action: "abort_grace"; reason: string };
 
 export interface TurnBudgetInput {
@@ -494,6 +513,17 @@ export function evaluateTurnBudgets(
 				},
 			};
 		}
+		const remaining = OUTER_GRACE_TURNS - next.wrapGraceTurns;
+		if (input.isContinuing && remaining === OUTER_GRACE_FINAL_WARN_REMAINING) {
+			return {
+				nextState: next,
+				decision: {
+					action: "grace_warning",
+					remainingTurns: remaining,
+					message: buildGraceWarningMessage(remaining, canCommit),
+				},
+			};
+		}
 		return { nextState: next, decision: { action: "none" } };
 	}
 
@@ -509,7 +539,13 @@ export function evaluateTurnBudgets(
 				decision: {
 					action: "wrap_budget",
 					reason: outerReason,
-					message: buildWrapUpMessage({ kind: "budget", reason: outerReason, commit: canCommit }),
+					message: buildWrapUpMessage({
+						kind: "budget",
+						reason: outerReason,
+						commit: canCommit,
+						handoffTracked: next.handoffTracked,
+						graceTurns: OUTER_GRACE_TURNS,
+					}),
 				},
 			};
 		}
@@ -533,6 +569,17 @@ export function evaluateTurnBudgets(
 				},
 			};
 		}
+		const remaining = CONTEXT_GRACE_TURNS - next.wrapGraceTurns;
+		if (input.isContinuing && remaining === CONTEXT_GRACE_FINAL_WARN_REMAINING) {
+			return {
+				nextState: next,
+				decision: {
+					action: "grace_warning",
+					remainingTurns: remaining,
+					message: buildGraceWarningMessage(remaining, canCommit),
+				},
+			};
+		}
 		return { nextState: next, decision: { action: "none" } };
 	}
 
@@ -552,6 +599,8 @@ export function evaluateTurnBudgets(
 							contextTokens: input.contextTokens,
 							wrapAtTokens,
 							commit: canCommit,
+							handoffTracked: next.handoffTracked,
+							graceTurns: CONTEXT_GRACE_TURNS,
 						}),
 					},
 				};
@@ -584,17 +633,39 @@ export function buildHeadsUpMessage(contextTokens: number, wrapAtTokens: number,
 
 export function buildWrapUpMessage(
 	opts:
-		| { kind: "context"; contextTokens: number; wrapAtTokens: number; commit: boolean }
-		| { kind: "budget"; reason: string; commit: boolean },
+		| {
+				kind: "context";
+				contextTokens: number;
+				wrapAtTokens: number;
+				commit: boolean;
+				handoffTracked?: boolean;
+				graceTurns?: number;
+		  }
+		| {
+				kind: "budget";
+				reason: string;
+				commit: boolean;
+				handoffTracked?: boolean;
+				graceTurns?: number;
+		  },
 ): string {
+	const graceTurns = opts.graceTurns ?? (opts.kind === "context" ? CONTEXT_GRACE_TURNS : OUTER_GRACE_TURNS);
 	const header =
 		opts.kind === "context"
-			? `[Loop wrap-up] Context reached ${formatTokens(opts.contextTokens)} (target ${formatTokens(opts.wrapAtTokens)}).`
-			: `[Loop wrap-up] Loop ${opts.reason} — this is the final wrap-up for this run.`;
+			? `[Loop wrap-up] Context reached ${formatTokens(opts.contextTokens)} (target ${formatTokens(opts.wrapAtTokens)}). You have ${graceTurns} tool turns remaining (hard-abort after ${graceTurns} turns or +${formatTokens(CONTEXT_GRACE_EXTRA_TOKENS)} tokens)—batch reads/edits/commands where possible.`
+			: `[Loop wrap-up] Loop ${opts.reason} — this is the final wrap-up for this run. You have ${graceTurns} tool turns remaining before hard-abort—batch commands where possible.`;
 	const commitLine = opts.commit
-		? "Create a clean local git commit for your completed work (never stage untracked HANDOFF.md or untracked plan files)."
+		? opts.handoffTracked
+			? "Create a clean local git commit for your completed work (HANDOFF.md is tracked in git, so include its update; never stage untracked plan files)."
+			: "Create a clean local git commit for your completed work (never stage untracked HANDOFF.md or untracked plan files)."
 		: "Leave the working tree in a clean, understandable state.";
 	return `${header} Do not start any new subtasks. Finish your current atomic change cleanly, run relevant verification, update HANDOFF.md (including commit hashes and exact remaining next steps) and any plan checkboxes on disk, ${commitLine} Then stop.`;
+}
+
+export function buildGraceWarningMessage(remainingTurns: number, commit: boolean): string {
+	const turnLabel = remainingTurns === 1 ? "turn" : "turns";
+	const commitClause = commit ? ", commit cleanly," : "";
+	return `[Loop wrap-up — final warning] Only ${remainingTurns} tool ${turnLabel} remaining before this session is hard-aborted and the loop pauses. Immediately finish updating HANDOFF.md${commitClause} and stop.`;
 }
 
 export function buildLegPrompt(state: LoopState, opts: { hasHandoff: boolean; hasDesign: boolean }): string {
@@ -633,7 +704,9 @@ export function buildLegPrompt(state: LoopState, opts: { hasHandoff: boolean; ha
 	);
 	if (canCommit) {
 		lines.push(
-			"3. Create at least one clean local git commit for your completed work. Do NOT stage or commit untracked HANDOFF.md or untracked plan files, and never run `git push`.",
+			state.handoffTracked
+				? "3. Create at least one clean local git commit for your completed work (HANDOFF.md is tracked in this repo, so commit its update too; do NOT stage untracked plan files, and do not run `git push` unless the overall goal explicitly asks for it)."
+				: "3. Create at least one clean local git commit for your completed work. Do NOT stage or commit untracked HANDOFF.md or untracked plan files, and do not run `git push` unless the overall goal explicitly asks for it.",
 		);
 	}
 	lines.push(
@@ -655,17 +728,20 @@ export function buildResumePrompt(state: LoopState, note: string): string {
 
 export function buildPreflightSummary(
 	config: LoopConfig,
-	opts: { inGitRepo: boolean; baseSha: string | null; dirtyTrackedCount: number },
+	opts: { inGitRepo: boolean; baseSha: string | null; dirtyTrackedCount: number; modelUnpriced?: boolean },
 ): string {
 	const lines: string[] = [
 		`Goal: ${config.goal}`,
 		`Caps: max ${config.maxLegs} sessions · time ${config.maxTimeMs != null ? formatDuration(config.maxTimeMs) : "unlimited"} · wrap-at ${formatWrapAt(config.wrapAt)}`,
 	];
 	const spendCaps: string[] = [];
-	if (config.maxTokens != null) spendCaps.push(`tokens ${formatTokens(config.maxTokens)}`);
+	if (config.maxTokens != null) spendCaps.push(`new tokens ${formatTokens(config.maxTokens)}`);
 	if (config.maxCost != null) spendCaps.push(`cost ${formatCost(config.maxCost)}`);
 	if (spendCaps.length > 0) {
 		lines.push(`Spend caps: ${spendCaps.join(" · ")}`);
+	}
+	if (config.maxCost != null && opts.modelUnpriced) {
+		lines.push("Warning: current model has no pricing, so --max-cost will never trigger (use --max-tokens).");
 	}
 	if (!opts.inGitRepo) {
 		lines.push("Git: not a git repo (commit checks disabled)");
@@ -741,13 +817,13 @@ export function restoreLoopStateFromBranch(branch: readonly SessionEntry[]): Loo
 export function buildLoopHelpText(): string {
 	return [
 		"Usage:",
-		"  /loop <goal> [flags]",
-		"  /loop status | pause | resume [note] | stop",
+		"  /loopi <goal> [flags]",
+		"  /loopi status | pause | resume [note] | stop",
 		"",
 		"Flags:",
 		`  --max <N>          Max sessions/legs (default: ${DEFAULT_MAX_LEGS})`,
 		"  --max-time <dur>   Max wall-clock budget, e.g. 90m, 2h, none (default: 90m)",
-		"  --max-tokens <N>   Max cumulative tokens across loop, e.g. 500k, 1.5M",
+		"  --max-tokens <N>   Max new tokens (excl. cache reads) across loop, e.g. 500k, 1.5M",
 		"  --max-cost <USD>   Max cumulative cost across loop, e.g. 5, $2.50",
 		"  --wrap-at <N|%>    Per-session wrap-up threshold (default: 160k)",
 		`  --retries <N>      In-session retries on post-leg check miss (default: ${DEFAULT_RETRIES})`,

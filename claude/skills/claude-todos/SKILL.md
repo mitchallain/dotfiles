@@ -1,6 +1,7 @@
 ---
 name: claude-todos
 description: "Manual-invocation only via /claude-todos slash command. Finds and completes TODO(claude): markers in the specified files or directories. Do not auto-invoke — this skill is triggered explicitly by the user through its slash command and should not be used in response to generic requests about TODOs, code cleanup, or task completion."
+disable-model-invocation: true
 ---
 
 # claude-todos

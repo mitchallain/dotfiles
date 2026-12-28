@@ -117,6 +117,11 @@ test("mode:set from loop extension omits redundant footer status and survives lo
 	assert.equal(h.beforeAgentStart(), NORMAL_MODE_PROMPT);
 });
 
+test("LOOP_MODE_PROMPT defaults to no git push while deferring to the loop goal/prompt", () => {
+	assert.match(LOOP_MODE_PROMPT, /By default, do not run `git push`/);
+	assert.match(LOOP_MODE_PROMPT, /unless explicitly instructed by the loop goal\/prompt/);
+});
+
 test("restores persisted mode from session branch on session_start", () => {
 	const branch = [{ type: "custom", customType: MODE_ENTRY_TYPE, data: { mode: "loop" } }];
 	assert.equal(restoreModeFromBranch(branch as any), "loop");

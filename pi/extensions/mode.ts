@@ -5,7 +5,7 @@
  * injected via `before_agent_start` (`event.systemPromptOptions.sections.mode`).
  *
  * - `normal` (default): asks for confirmation before editing, committing, or pushing.
- * - `loop`: authorizes edits and local commits without confirmation (still never pushes).
+ * - `loop`: authorizes edits and local commits without confirmation (does not push by default unless the loop goal/prompt asks for it).
  *
  * Controlled via `/mode [normal|loop]` or programmatically via `pi.events`:
  *   pi.events.emit("mode:set", { mode: "loop", source: "loop" })
@@ -30,7 +30,7 @@ export const NORMAL_MODE_PROMPT =
 	"When discussing source code, please wait until explicitly asked to make changes or prompt the user to confirm before editing code, committing, or pushing to a remote git server.";
 
 export const LOOP_MODE_PROMPT =
-	"Autonomous loop mode is active. You are authorized to edit files, run verification commands, and create local git commits without asking for confirmation. Never run `git push` or destructive remote operations without explicit user confirmation.";
+	"Autonomous loop mode is active. You are authorized to edit files, run verification commands, and create local git commits without asking for confirmation. By default, do not run `git push` or destructive remote operations unless explicitly instructed by the loop goal/prompt or confirmed by the user.";
 
 export function parseModeArg(raw: string): WorkMode | null {
 	const normalized = raw.trim().toLowerCase();

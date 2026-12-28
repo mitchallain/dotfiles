@@ -354,7 +354,7 @@ test("enforces max 3 consecutive auto-continues and resets on real user input or
 	assert.equal(h.sentMessages.length, MAX_AUTO_CONTINUES * 2 + 1);
 });
 
-test("skips auto-continue while /loop owns the session", () => {
+test("skips auto-continue while /loopi owns the session", () => {
 	const h = makeHarness([
 		{ type: "custom", customType: "pi-loop-state", data: { status: "running" } },
 		assistantEntry("m1", "error", "Response incomplete without a provider reason"),

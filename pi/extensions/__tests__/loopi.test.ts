@@ -5,16 +5,22 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+	buildLegPrompt,
+	buildPreflightSummary,
+	buildWrapUpMessage,
+	CONTEXT_GRACE_FINAL_WARN_REMAINING,
 	CONTEXT_GRACE_TURNS,
 	DEFAULT_MAX_LEGS,
 	DEFAULT_MAX_TIME_MS,
 	DEFAULT_RETRIES,
 	evaluateLegChecks,
 	evaluateTurnBudgets,
+	extractMessageUsage,
 	formatLoopStatus,
 	LOOP_ENTRY_TYPE,
 	LOOP_SIGNAL_TOOL,
 	type LoopState,
+	OUTER_GRACE_FINAL_WARN_REMAINING,
 	OUTER_GRACE_TURNS,
 	parseCostUsd,
 	parseDurationMs,
@@ -22,8 +28,8 @@ import {
 	parseTokenCount,
 	parseWrapAt,
 	resolveWrapAtTokens,
-} from "../loop/core.ts";
-import loopExtension from "../loop/index.ts";
+} from "../loopi/core.ts";
+import loopExtension from "../loopi/index.ts";
 import { MODE_SET_EVENT } from "../mode.ts";
 
 function makeBaseState(overrides: Partial<LoopState> = {}): LoopState {
@@ -122,32 +128,63 @@ test("parseLoopArgs handles subcommands, quoted goals, and flags in any position
 test("formatLoopStatus includes token and cost budgets when provided", () => {
 	const now = 14 * 60 * 1000;
 	const base = makeBaseState();
-	assert.equal(formatLoopStatus(base, now), "loop 2/10 · 14m/1h30m · 245k ($1.82)");
+	assert.equal(formatLoopStatus(base, now), "loop 2/10 · 14m/1h30m · 245k new ($1.82)");
 
 	const withBoth = makeBaseState({
 		config: { ...base.config, maxTokens: 1_000_000, maxCost: 5 },
 	});
-	assert.equal(formatLoopStatus(withBoth, now), "loop 2/10 · 14m/1h30m · 245k/1.0M · $1.82/$5.00");
+	assert.equal(formatLoopStatus(withBoth, now), "loop 2/10 · 14m/1h30m · 245k/1.0M new · $1.82/$5.00");
 
 	const withTokensOnly = makeBaseState({
 		config: { ...base.config, maxTokens: 500_000 },
 	});
-	assert.equal(formatLoopStatus(withTokensOnly, now), "loop 2/10 · 14m/1h30m · 245k/500k ($1.82)");
+	assert.equal(formatLoopStatus(withTokensOnly, now), "loop 2/10 · 14m/1h30m · 245k/500k new ($1.82)");
 
 	const withCostOnly = makeBaseState({
 		config: { ...base.config, maxCost: 5 },
 	});
-	assert.equal(formatLoopStatus(withCostOnly, now), "loop 2/10 · 14m/1h30m · 245k · $1.82/$5.00");
+	assert.equal(formatLoopStatus(withCostOnly, now), "loop 2/10 · 14m/1h30m · 245k new · $1.82/$5.00");
 
 	const paused = makeBaseState({
 		status: "paused",
 		pausedAtMs: 10 * 60 * 1000,
 	});
 	// Elapsed freezes at pausedAtMs
-	assert.equal(formatLoopStatus(paused, 50 * 60 * 1000), "loop paused 2/10 · 10m/1h30m · 245k ($1.82)");
+	assert.equal(formatLoopStatus(paused, 50 * 60 * 1000), "loop paused 2/10 · 10m/1h30m · 245k new ($1.82)");
 
 	const wrapping = makeBaseState({ wrapUpSent: true });
-	assert.equal(formatLoopStatus(wrapping, now), "loop 2/10 [wrap] · 14m/1h30m · 245k ($1.82)");
+	assert.equal(formatLoopStatus(wrapping, now), "loop 2/10 [wrap] · 14m/1h30m · 245k new ($1.82)");
+});
+
+test("formatLoopStatus hides zero cost unless --max-cost is set", () => {
+	const now = 14 * 60 * 1000;
+	const base = makeBaseState({ totalCost: 0 });
+	assert.equal(formatLoopStatus(base, now), "loop 2/10 · 14m/1h30m · 245k new");
+
+	const capped = makeBaseState({ totalCost: 0, config: { ...base.config, maxCost: 5 } });
+	assert.equal(formatLoopStatus(capped, now), "loop 2/10 · 14m/1h30m · 245k new · $0.00/$5.00");
+});
+
+test("extractMessageUsage counts new tokens, not cache re-reads", () => {
+	const usage = (u: object) => extractMessageUsage({ role: "assistant", usage: u });
+
+	assert.deepEqual(
+		usage({ input: 2, output: 512, cacheRead: 85_186, cacheWrite: 1_410, totalTokens: 87_110, cost: { total: 0.1 } }),
+		{ tokens: 1_924, cost: 0.1 },
+	);
+	assert.equal(usage({ input: 0, output: 0, cacheRead: 5_000, cacheWrite: 0, totalTokens: 5_000 }).tokens, 0);
+	// No breakdown -> fall back to the provider total
+	assert.equal(usage({ totalTokens: 50_000 }).tokens, 50_000);
+	assert.deepEqual(extractMessageUsage({ role: "user" }), { tokens: 0, cost: 0 });
+});
+
+test("buildPreflightSummary warns when --max-cost cannot trigger", () => {
+	const { config } = makeBaseState();
+	const facts = { inGitRepo: true, baseSha: "aaaa1111", dirtyTrackedCount: 0 };
+	const capped = { ...config, maxCost: 5 };
+	assert.match(buildPreflightSummary(capped, { ...facts, modelUnpriced: true }), /--max-cost will never trigger/);
+	assert.doesNotMatch(buildPreflightSummary(capped, { ...facts, modelUnpriced: false }), /never trigger/);
+	assert.doesNotMatch(buildPreflightSummary(config, { ...facts, modelUnpriced: true }), /never trigger/);
 });
 
 test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and aborts after grace window", () => {
@@ -205,7 +242,7 @@ test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and a
 	assert.equal(r.decision.action, "none");
 	s = r.nextState;
 
-	// 100% (160k) -> wrap-up
+	// 100% (160k) -> wrap-up (includes grace turn count)
 	r = evaluateTurnBudgets(s, {
 		contextTokens: 162_000,
 		contextWindow: 200_000,
@@ -216,10 +253,12 @@ test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and a
 		isContinuing: true,
 	});
 	assert.equal(r.decision.action, "wrap_context");
+	assert.match(r.decision.message, new RegExp(`${CONTEXT_GRACE_TURNS} tool turns remaining`));
 	assert.equal(r.nextState.legWrapReason, "context");
 	s = r.nextState;
 
-	// Grace turns -> aborts at CONTEXT_GRACE_TURNS
+	// Grace turns -> final warning at CONTEXT_GRACE_FINAL_WARN_REMAINING, aborts at CONTEXT_GRACE_TURNS
+	const warnTurn = CONTEXT_GRACE_TURNS - CONTEXT_GRACE_FINAL_WARN_REMAINING;
 	for (let i = 1; i <= CONTEXT_GRACE_TURNS; i++) {
 		r = evaluateTurnBudgets(s, {
 			contextTokens: 165_000 + i * 1000,
@@ -231,7 +270,10 @@ test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and a
 			isContinuing: true,
 		});
 		s = r.nextState;
-		if (i < CONTEXT_GRACE_TURNS) {
+		if (i === warnTurn) {
+			assert.equal(r.decision.action, "grace_warning");
+			assert.equal(r.decision.remainingTurns, CONTEXT_GRACE_FINAL_WARN_REMAINING);
+		} else if (i < CONTEXT_GRACE_TURNS) {
 			assert.equal(r.decision.action, "none");
 		} else {
 			assert.equal(r.decision.action, "abort_grace");
@@ -265,9 +307,11 @@ test("evaluateTurnBudgets triggers graceful wrap-up on outer cost/token/time cap
 		isContinuing: true,
 	});
 	assert.equal(r.decision.action, "wrap_budget");
+	assert.match(r.decision.message, new RegExp(`${OUTER_GRACE_TURNS} tool turns remaining`));
 	assert.equal(r.nextState.legWrapReason, "budget");
 
 	let s = r.nextState;
+	const warnTurn = OUTER_GRACE_TURNS - OUTER_GRACE_FINAL_WARN_REMAINING;
 	for (let i = 1; i <= OUTER_GRACE_TURNS; i++) {
 		r = evaluateTurnBudgets(s, {
 			contextTokens: 55_000,
@@ -279,8 +323,50 @@ test("evaluateTurnBudgets triggers graceful wrap-up on outer cost/token/time cap
 			isContinuing: true,
 		});
 		s = r.nextState;
-		assert.equal(r.decision.action, i < OUTER_GRACE_TURNS ? "none" : "abort_grace");
+		if (i === warnTurn) {
+			assert.equal(r.decision.action, "grace_warning");
+			assert.equal(r.decision.remainingTurns, OUTER_GRACE_FINAL_WARN_REMAINING);
+		} else {
+			assert.equal(r.decision.action, i < OUTER_GRACE_TURNS ? "none" : "abort_grace");
+		}
 	}
+});
+
+test("wrap-up and leg prompts adapt HANDOFF.md commit guidance when HANDOFF.md is tracked", () => {
+	const trackedWrap = buildWrapUpMessage({
+		kind: "context",
+		contextTokens: 161_000,
+		wrapAtTokens: 160_000,
+		commit: true,
+		handoffTracked: true,
+	});
+	assert.match(trackedWrap, /HANDOFF\.md is tracked in git/);
+	assert.doesNotMatch(trackedWrap, /never stage untracked HANDOFF\.md/);
+
+	const untrackedWrap = buildWrapUpMessage({
+		kind: "context",
+		contextTokens: 161_000,
+		wrapAtTokens: 160_000,
+		commit: true,
+		handoffTracked: false,
+	});
+	assert.match(untrackedWrap, /never stage untracked HANDOFF\.md/);
+
+	const trackedPrompt = buildLegPrompt(makeBaseState({ handoffTracked: true }), {
+		hasHandoff: true,
+		hasDesign: false,
+	});
+	assert.match(trackedPrompt, /HANDOFF\.md is tracked in this repo/);
+	assert.match(trackedPrompt, /do not run `git push` unless the overall goal explicitly asks for it/);
+	assert.doesNotMatch(trackedPrompt, /never run `git push`/);
+
+	const untrackedPrompt = buildLegPrompt(makeBaseState({ handoffTracked: false }), {
+		hasHandoff: true,
+		hasDesign: false,
+	});
+	assert.match(untrackedPrompt, /Do NOT stage or commit untracked HANDOFF\.md/);
+	assert.match(untrackedPrompt, /do not run `git push` unless the overall goal explicitly asks for it/);
+	assert.doesNotMatch(untrackedPrompt, /never run `git push`/);
 });
 
 test("evaluateLegChecks validates HANDOFF.md freshness, clean tree, new commit, and untracked HANDOFF protection", () => {
@@ -322,6 +408,9 @@ test("evaluateLegChecks validates HANDOFF.md freshness, clean tree, new commit, 
 function makeExtensionHarness(opts: {
 	cwd: string;
 	confirmResult?: boolean;
+	model?: { provider: string; id: string; contextWindow?: number };
+	thinkingLevel?: string;
+	availableModels?: Array<{ provider: string; id: string; contextWindow?: number }>;
 	git?: {
 		inGitRepo?: boolean;
 		headSha?: string;
@@ -337,6 +426,10 @@ function makeExtensionHarness(opts: {
 	const replacementSentMessages: string[] = [];
 	const notices: Array<{ msg: string; level: string }> = [];
 	const statuses = new Map<string, string | undefined>();
+	const setModelCalls: Array<{ provider: string; id: string }> = [];
+	const setThinkingCalls: string[] = [];
+	let currentModel = opts.model ?? { provider: "openrouter", id: "google/gemini-4-neon", contextWindow: 200_000 };
+	let currentThinkingLevel = opts.thinkingLevel ?? "high";
 	let commandHandler: any;
 	let signalTool: any;
 	let activeTools = ["read", "bash", "edit", "write"];
@@ -366,11 +459,21 @@ function makeExtensionHarness(opts: {
 			if (spec.name === LOOP_SIGNAL_TOOL) signalTool = spec;
 		},
 		registerCommand(name: string, spec: any) {
-			if (name === "loop") commandHandler = spec.handler;
+			if (name === "loopi") commandHandler = spec.handler;
 		},
 		getActiveTools: () => [...activeTools],
 		setActiveTools(next: string[]) {
 			activeTools = [...next];
+		},
+		getThinkingLevel: () => currentThinkingLevel,
+		setThinkingLevel(level: string) {
+			currentThinkingLevel = level;
+			setThinkingCalls.push(level);
+		},
+		async setModel(model: { provider: string; id: string; contextWindow?: number }) {
+			currentModel = model;
+			setModelCalls.push({ provider: model.provider, id: model.id });
+			return true;
 		},
 		appendEntry(customType: string, data: unknown) {
 			entries.push({ type: "custom", customType, data });
@@ -404,7 +507,15 @@ function makeExtensionHarness(opts: {
 		cwd: opts.cwd,
 		hasUI: true,
 		isIdle: () => true,
-		model: { contextWindow: 200_000 },
+		get model() {
+			return currentModel;
+		},
+		modelRegistry: {
+			find(provider: string, id: string) {
+				const pool = opts.availableModels ?? [currentModel];
+				return pool.find((m) => m.provider === provider && m.id === id);
+			},
+		},
 		getContextUsage: () => ({ tokens: 40_000, contextWindow: 200_000, percent: 20 }),
 		abort() {
 			abortCount += 1;
@@ -461,6 +572,8 @@ function makeExtensionHarness(opts: {
 		replacementSentMessages,
 		notices,
 		statuses,
+		setModelCalls,
+		setThinkingCalls,
 		get activeTools() {
 			return activeTools;
 		},
@@ -478,12 +591,12 @@ function makeExtensionHarness(opts: {
 		},
 		runLoop: (args: string) => commandHandler(args, ctx),
 		callSignalTool: (params: any) => signalTool.execute("tc-1", params),
-		emitSessionStart: (branch?: any[]) => {
+		emitSessionStart: (branch?: any[], event: any = {}) => {
 			if (branch) {
 				entries.length = 0;
 				entries.push(...branch);
 			}
-			return handlers.get("session_start")?.({}, ctx);
+			return handlers.get("session_start")?.(event, ctx);
 		},
 		emitTurnEnd: (event: any) => handlers.get("turn_end")?.(event, ctx),
 		emitSettled: (event: any = {}) => handlers.get("agent_settled")?.(event, ctx),
@@ -513,11 +626,11 @@ test("full relay flow: start -> retry missing handoff -> handoff to leg 2 -> leg
 			entries: [],
 			outcome: "completed",
 		});
-		assert.match(h.statuses.get("loop") ?? "", /50k · \$0\.40\/\$5\.00/);
+		assert.match(h.statuses.get("loop") ?? "", /50k new · \$0\.40\/\$5\.00/);
 
 		// Model settles without updating HANDOFF.md or committing -> dispatches _settle -> retries in-session
 		h.emitSettled({ aborted: false });
-		assert.equal(h.sentUserMessages.at(-1)?.msg, "/loop _settle");
+		assert.equal(h.sentUserMessages.at(-1)?.msg, "/loopi _settle");
 		assert.equal(h.sentUserMessages.at(-1)?.opts?.expandPromptTemplates, true);
 
 		await h.runLoop("_settle");
@@ -541,12 +654,38 @@ test("full relay flow: start -> retry missing handoff -> handoff to leg 2 -> leg
 		assert.equal(h.replacementSentMessages.length, 1);
 		assert.match(h.replacementSentMessages[0], /\[Loop session 2\/4\]/);
 
-		// Simulate fresh session 2 restoring from setupEntries and signaling done
-		const h2 = makeExtensionHarness({ cwd: dir, git: { headSha: "cccc2222" } });
-		h2.emitSessionStart(h.setupEntries);
+		// Simulate fresh session 2 starting on a different default model and restoring leg 1's model + thinking level
+		const opus = { provider: "claude-bridge", id: "claude-opus-5-5", contextWindow: 200_000 };
+		const gemini = { provider: "openrouter", id: "google/gemini-4-neon", contextWindow: 1_000_000 };
+		const h2 = makeExtensionHarness({
+			cwd: dir,
+			model: gemini,
+			thinkingLevel: "medium",
+			availableModels: [opus, gemini],
+			git: { headSha: "cccc2222" },
+		});
+		// Override setupEntries model/thinking to verify restoration on reason === "new"
+		h.setupEntries[0].data.model = { provider: opus.provider, id: opus.id };
+		h.setupEntries[0].data.thinkingLevel = "max";
+		await h2.emitSessionStart(h.setupEntries, { reason: "new" });
+		assert.deepEqual(h2.setModelCalls, [{ provider: opus.provider, id: opus.id }]);
+		assert.deepEqual(h2.setThinkingCalls, ["max"]);
 		assert.equal(h2.modeEvents.at(-1)?.mode, "loop");
 		assert.ok(h2.activeTools.includes(LOOP_SIGNAL_TOOL));
 		assert.match(h2.statuses.get("loop") ?? "", /^loop 2\/4/);
+
+		// On reload (not "new"), session_start should NOT override the user's current model
+		const h3 = makeExtensionHarness({
+			cwd: dir,
+			model: gemini,
+			thinkingLevel: "medium",
+			availableModels: [opus, gemini],
+			git: { headSha: "cccc2222" },
+		});
+		await h3.emitSessionStart(h.setupEntries, { reason: "reload" });
+		assert.deepEqual(h3.setModelCalls, []);
+		assert.deepEqual(h3.setThinkingCalls, []);
+		h3.emitShutdown();
 
 		const toolRes = await h2.callSignalTool({ status: "done", reason: "All phases complete" });
 		assert.equal(toolRes.terminate, true);
@@ -565,7 +704,7 @@ test("full relay flow: start -> retry missing handoff -> handoff to leg 2 -> leg
 	}
 });
 
-test("Esc abort pauses loop cleanly and /loop resume + /loop stop work", async () => {
+test("Esc abort pauses loop cleanly and /loopi resume + /loopi stop work", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-loop-test-"));
 	try {
 		const h = makeExtensionHarness({ cwd: dir });
