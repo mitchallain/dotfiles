@@ -16,9 +16,6 @@ export const DEFAULT_WRAP_AT: WrapAtSpec = { kind: "tokens", value: 160_000 };
 export const DEFAULT_RETRIES = 2;
 
 export const HEADS_UP_RATIO = 0.75;
-export const CONTEXT_GRACE_TURNS = 12;
-export const CONTEXT_GRACE_EXTRA_TOKENS = 60_000;
-export const CONTEXT_GRACE_FINAL_WARN_REMAINING = 2;
 export const OUTER_GRACE_TURNS = 6;
 export const OUTER_GRACE_FINAL_WARN_REMAINING = 2;
 
@@ -39,6 +36,9 @@ export interface LoopConfig {
 
 export type LoopStatus = "running" | "paused" | "completed" | "stopped";
 
+/** Graceful exit requested by the user or by the model's pause signal: wrap up, pass the checks, then exit. */
+export type ExitRequest = "pause" | "stop";
+
 export interface LoopSignal {
 	status: "done" | "pause";
 	reason?: string;
@@ -55,6 +55,7 @@ export interface LoopState {
 	config: LoopConfig;
 	leg: number;
 	startedAtMs: number;
+	/** When the clock stopped: set while paused and after the loop ends. */
 	pausedAtMs?: number;
 	pausedDurationMs: number;
 	totalTokens: number;
@@ -71,7 +72,13 @@ export interface LoopState {
 	wrapGraceTurns: number;
 	legWrapReason: "context" | "budget" | null;
 	budgetHitReason?: string;
-	pauseRequested: boolean;
+	exitRequest?: ExitRequest;
+	/** Model-supplied reason for the exit, when it came from `loop_signal`. */
+	exitReason?: string;
+	/** The model has been told about `exitRequest`, so a failed check now costs a retry. */
+	exitNotified?: boolean;
+	/** Paused after passing the exit checks (as opposed to interrupted mid-work). */
+	wrappedUp?: boolean;
 	pauseReason?: string;
 	lastCountedMessageEntryId?: string;
 	model?: LoopModelRef;
@@ -82,7 +89,7 @@ export type ParsedLoopCommand =
 	| { kind: "help" }
 	| { kind: "status" }
 	| { kind: "pause" }
-	| { kind: "stop" }
+	| { kind: "stop"; now: boolean }
 	| { kind: "resume"; note: string }
 	| { kind: "settle" }
 	| { kind: "start"; config: LoopConfig }
@@ -209,7 +216,8 @@ export function parseLoopArgs(raw: string): ParsedLoopCommand {
 	if (first === "help" || first === "--help" || first === "-h") return { kind: "help" };
 	if (first === "status" && tokens.length === 1) return { kind: "status" };
 	if (first === "pause" && tokens.length === 1) return { kind: "pause" };
-	if (first === "stop" && tokens.length === 1) return { kind: "stop" };
+	if (first === "stop" && tokens.length === 1) return { kind: "stop", now: false };
+	if (first === "stop" && tokens.length === 2 && tokens[1] === "--now") return { kind: "stop", now: true };
 	if (first === "_settle" && tokens.length === 1) return { kind: "settle" };
 	if (first === "resume") {
 		return { kind: "resume", note: tokens.slice(1).join(" ").trim() };
@@ -381,7 +389,7 @@ export function formatWrapAt(spec: WrapAtSpec): string {
 }
 
 export function getElapsedMs(state: LoopState, nowMs: number): number {
-	const end = state.status === "paused" && state.pausedAtMs != null ? state.pausedAtMs : nowMs;
+	const end = state.status !== "running" && state.pausedAtMs != null ? state.pausedAtMs : nowMs;
 	return Math.max(0, end - state.startedAtMs - state.pausedDurationMs);
 }
 
@@ -390,6 +398,8 @@ export function formatLoopStatus(state: LoopState, nowMs: number): string {
 	let prefix: string;
 	if (state.status === "paused") {
 		prefix = `loop paused ${legPart}`;
+	} else if (state.exitRequest) {
+		prefix = `loop ${legPart} [${state.exitRequest === "pause" ? "pausing" : "stopping"}]`;
 	} else if (state.wrapUpSent || state.legWrapReason) {
 		prefix = `loop ${legPart} [wrap]`;
 	} else {
@@ -460,6 +470,7 @@ export type TurnBudgetAction =
 	| { action: "heads_up"; message: string }
 	| { action: "wrap_context"; message: string }
 	| { action: "wrap_budget"; message: string; reason: string }
+	| { action: "wrap_exit"; message: string }
 	| { action: "grace_warning"; message: string; remainingTurns: number }
 	| { action: "abort_grace"; reason: string };
 
@@ -544,7 +555,6 @@ export function evaluateTurnBudgets(
 						reason: outerReason,
 						commit: canCommit,
 						handoffTracked: next.handoffTracked,
-						graceTurns: OUTER_GRACE_TURNS,
 					}),
 				},
 			};
@@ -552,62 +562,50 @@ export function evaluateTurnBudgets(
 		return { nextState: next, decision: { action: "none" } };
 	}
 
-	// 2. Check per-leg context awareness (--wrap-at)
+	// 2. Requested pause/stop: repeat until the model settles, so the request survives compaction.
+	if (next.exitRequest) {
+		if (!input.isContinuing) return { nextState: next, decision: { action: "none" } };
+		next.exitNotified = true;
+		return {
+			nextState: next,
+			decision: {
+				action: "wrap_exit",
+				message: buildWrapUpMessage({
+					kind: "exit",
+					action: next.exitRequest,
+					commit: canCommit,
+					handoffTracked: next.handoffTracked,
+				}),
+			},
+		};
+	}
+
+	// 3. Check per-leg context awareness (--wrap-at)
 	const wrapAtTokens = resolveWrapAtTokens(next.config.wrapAt, input.contextWindow);
 
-	if (next.legWrapReason === "context") {
-		next.wrapGraceTurns += 1;
-		const hitTurnCap = next.wrapGraceTurns >= CONTEXT_GRACE_TURNS;
-		const hitTokenCap =
-			input.contextTokens != null && input.contextTokens >= wrapAtTokens + CONTEXT_GRACE_EXTRA_TOKENS;
-		if (input.isContinuing && (hitTurnCap || hitTokenCap)) {
-			return {
-				nextState: next,
-				decision: {
-					action: "abort_grace",
-					reason: `Exceeded context wrap-up grace window (${formatTokens(input.contextTokens ?? wrapAtTokens)} / ${formatTokens(wrapAtTokens)} target)`,
-				},
-			};
-		}
-		const remaining = CONTEXT_GRACE_TURNS - next.wrapGraceTurns;
-		if (input.isContinuing && remaining === CONTEXT_GRACE_FINAL_WARN_REMAINING) {
-			return {
-				nextState: next,
-				decision: {
-					action: "grace_warning",
-					remainingTurns: remaining,
-					message: buildGraceWarningMessage(remaining, canCommit),
-				},
-			};
-		}
-		return { nextState: next, decision: { action: "none" } };
+	// Once triggered, keep reminding on continuing turns until session_compact resets the flags.
+	const reachedTarget = wrapAtTokens > 0 && input.contextTokens != null && input.contextTokens >= wrapAtTokens;
+	if (next.legWrapReason === "context" || reachedTarget) {
+		next.wrapUpSent = true;
+		next.headsUpSent = true;
+		next.legWrapReason = "context";
+		if (!input.isContinuing) return { nextState: next, decision: { action: "none" } };
+		return {
+			nextState: next,
+			decision: {
+				action: "wrap_context",
+				message: buildWrapUpMessage({
+					kind: "context",
+					contextTokens: input.contextTokens,
+					wrapAtTokens,
+					commit: canCommit,
+					handoffTracked: next.handoffTracked,
+				}),
+			},
+		};
 	}
 
 	if (input.contextTokens != null && wrapAtTokens > 0) {
-		if (input.contextTokens >= wrapAtTokens) {
-			next.wrapUpSent = true;
-			next.headsUpSent = true;
-			next.legWrapReason = "context";
-			next.wrapGraceTurns = 0;
-			if (input.isContinuing) {
-				return {
-					nextState: next,
-					decision: {
-						action: "wrap_context",
-						message: buildWrapUpMessage({
-							kind: "context",
-							contextTokens: input.contextTokens,
-							wrapAtTokens,
-							commit: canCommit,
-							handoffTracked: next.handoffTracked,
-							graceTurns: CONTEXT_GRACE_TURNS,
-						}),
-					},
-				};
-			}
-			return { nextState: next, decision: { action: "none" } };
-		}
-
 		const headsUpThreshold = Math.floor(wrapAtTokens * HEADS_UP_RATIO);
 		if (!next.headsUpSent && input.contextTokens >= headsUpThreshold) {
 			next.headsUpSent = true;
@@ -635,31 +633,39 @@ export function buildWrapUpMessage(
 	opts:
 		| {
 				kind: "context";
-				contextTokens: number;
+				contextTokens: number | null;
 				wrapAtTokens: number;
 				commit: boolean;
 				handoffTracked?: boolean;
-				graceTurns?: number;
 		  }
 		| {
 				kind: "budget";
 				reason: string;
 				commit: boolean;
 				handoffTracked?: boolean;
-				graceTurns?: number;
+		  }
+		| {
+				kind: "exit";
+				action: ExitRequest;
+				commit: boolean;
+				handoffTracked?: boolean;
 		  },
 ): string {
-	const graceTurns = opts.graceTurns ?? (opts.kind === "context" ? CONTEXT_GRACE_TURNS : OUTER_GRACE_TURNS);
-	const header =
-		opts.kind === "context"
-			? `[Loop wrap-up] Context reached ${formatTokens(opts.contextTokens)} (target ${formatTokens(opts.wrapAtTokens)}). You have ${graceTurns} tool turns remaining (hard-abort after ${graceTurns} turns or +${formatTokens(CONTEXT_GRACE_EXTRA_TOKENS)} tokens)—batch reads/edits/commands where possible.`
-			: `[Loop wrap-up] Loop ${opts.reason} — this is the final wrap-up for this run. You have ${graceTurns} tool turns remaining before hard-abort—batch commands where possible.`;
+	let header: string;
+	if (opts.kind === "context") {
+		const usage = opts.contextTokens == null ? "" : ` (currently ${formatTokens(opts.contextTokens)})`;
+		header = `[Loop wrap-up] Context reached the ${formatTokens(opts.wrapAtTokens)} target${usage}. Wrap up now before auto-compaction.`;
+	} else if (opts.kind === "exit") {
+		header = `[Loop wrap-up] The user asked to ${opts.action} this loop. Bring your current work to a clean state now; no further session will start.`;
+	} else {
+		header = `[Loop wrap-up] Loop ${opts.reason} — this is the final wrap-up for this run. You have ${OUTER_GRACE_TURNS} tool turns remaining before hard-abort—batch commands where possible.`;
+	}
 	const commitLine = opts.commit
 		? opts.handoffTracked
 			? "Create a clean local git commit for your completed work (HANDOFF.md is tracked in git, so include its update; never stage untracked plan files)."
 			: "Create a clean local git commit for your completed work (never stage untracked HANDOFF.md or untracked plan files)."
 		: "Leave the working tree in a clean, understandable state.";
-	return `${header} Do not start any new subtasks. Finish your current atomic change cleanly, run relevant verification, update HANDOFF.md (including commit hashes and exact remaining next steps) and any plan checkboxes on disk, ${commitLine} Then stop.`;
+	return `${header} Do not start any new subtasks. Finish your current atomic change cleanly, run relevant verification, update HANDOFF.md (what is done, commits, any failing checks, and what remains) and any plan checkboxes on disk. ${commitLine} Then stop.`;
 }
 
 export function buildGraceWarningMessage(remainingTurns: number, commit: boolean): string {
@@ -681,7 +687,9 @@ export function buildLegPrompt(state: LoopState, opts: { hasHandoff: boolean; ha
 
 	if (state.leg === 1) {
 		if (opts.hasHandoff) {
-			lines.push("Read HANDOFF.md first for prior context.");
+			lines.push(
+				"HANDOFF.md already existed before this loop. Read it first for background, but the overall goal above takes priority over any next steps it lists.",
+			);
 		}
 		lines.push(
 			"Take on one reasonable, well-scoped unit of work toward the overall goal (for example, one phase if working from a plan) that fits comfortably within a single session.",
@@ -700,8 +708,13 @@ export function buildLegPrompt(state: LoopState, opts: { hasHandoff: boolean; ha
 	lines.push("Before ending this session:");
 	lines.push("1. Run relevant verification/tests described in the plan or repo conventions.");
 	lines.push(
-		"2. Update any plan/checklist files on disk and write/update HANDOFF.md with completed work, commit log (including the starting SHA above), key decisions/gotchas, and exact next steps.",
+		`2. Update any plan/checklist files on disk and write/update HANDOFF.md so a fresh agent could continue without this conversation: what is done, commits${state.baseSha ? " (and the starting SHA above)" : ""}, key decisions/gotchas, and what is next. Use whatever format fits.`,
 	);
+	if (opts.hasHandoff) {
+		lines.push(
+			"   Keep HANDOFF.md's existing organization, still-relevant context, and unrelated content; correct whatever your work made stale, including finished work still listed as next.",
+		);
+	}
 	if (canCommit) {
 		lines.push(
 			state.handoffTracked
@@ -716,9 +729,37 @@ export function buildLegPrompt(state: LoopState, opts: { hasHandoff: boolean; ha
 	return lines.join("\n");
 }
 
-export function buildRetryFeedbackPrompt(issues: readonly string[]): string {
+export function buildRetryFeedbackPrompt(issues: readonly string[], exitRequest?: ExitRequest): string {
 	const bullets = issues.map((issue) => `- ${issue}`).join("\n");
-	return `[Loop post-session check] Before handing off, please resolve:\n${bullets}\n\nFix these directly and stop when ready.`;
+	const lead = exitRequest
+		? `This loop is about to ${exitRequest}. Do not start new work. First resolve:`
+		: "Before ending this session, please resolve:";
+	return `[Loop post-session check] ${lead}\n${bullets}\n\nFix these directly and stop when ready.`;
+}
+
+function formatAge(ms: number): string {
+	const days = Math.floor(ms / 86_400_000);
+	if (days < 1) return formatDuration(ms);
+	return days === 1 ? "1 day" : `${days} days`;
+}
+
+/** Final facts for exit notifications. Only reports what the harness itself can observe. */
+export function formatExitSummary(
+	state: LoopState,
+	nowMs: number,
+	facts: Pick<LegCheckFacts, "handoffExists" | "handoffUpdated" | "trackedDirtyFiles">,
+): string {
+	const dirty = facts.trackedDirtyFiles.length;
+	const workspace: string[] = [];
+	if (state.inGitRepo) {
+		workspace.push(`Git: ${dirty === 0 ? "no uncommitted tracked changes" : `${dirty} uncommitted tracked file(s)`}`);
+	}
+	const handoff = !facts.handoffExists ? "none" : facts.handoffUpdated ? "updated this session" : "not updated this session";
+	workspace.push(`HANDOFF.md: ${handoff}`);
+	return [
+		`${state.leg}/${state.config.maxLegs} sessions · ${formatDuration(getElapsedMs(state, nowMs))} · ${formatTokens(state.totalTokens)} new tokens${formatCostSuffix(state.totalCost)}`,
+		workspace.join(" · "),
+	].join("\n");
 }
 
 export function buildResumePrompt(state: LoopState, note: string): string {
@@ -728,7 +769,14 @@ export function buildResumePrompt(state: LoopState, note: string): string {
 
 export function buildPreflightSummary(
 	config: LoopConfig,
-	opts: { inGitRepo: boolean; baseSha: string | null; dirtyTrackedCount: number; modelUnpriced?: boolean },
+	opts: {
+		inGitRepo: boolean;
+		baseSha: string | null;
+		dirtyTrackedCount: number;
+		modelUnpriced?: boolean;
+		/** Age of a non-empty HANDOFF.md that predates the loop. */
+		handoffAgeMs?: number | null;
+	},
 ): string {
 	const lines: string[] = [
 		`Goal: ${config.goal}`,
@@ -753,6 +801,9 @@ export function buildPreflightSummary(
 			lines.push(`Warning: ${opts.dirtyTrackedCount} tracked file(s) currently have uncommitted changes.`);
 		}
 	}
+	if (opts.handoffAgeMs != null) {
+		lines.push(`HANDOFF.md: exists (modified ${formatAge(opts.handoffAgeMs)} ago), will be read and updated`);
+	}
 	return lines.join("\n");
 }
 
@@ -767,12 +818,13 @@ export interface LegCheckFacts {
 
 export function evaluateLegChecks(
 	state: LoopState,
-	mode: "handoff" | "done" | "budget_end",
+	mode: "handoff" | "done" | "exit",
 	facts: LegCheckFacts,
 ): { ok: boolean; issues: string[] } {
 	const issues: string[] = [];
 
-	if (mode === "handoff" || mode === "budget_end") {
+	// A loop finished in its first session has no baton to keep current; later ones do.
+	if (mode !== "done" || state.leg > 1) {
 		if (!facts.handoffExists || !facts.handoffNonEmpty) {
 			issues.push("HANDOFF.md is missing or empty — write HANDOFF.md with context and next steps.");
 		} else if (!facts.handoffUpdated) {
@@ -818,7 +870,11 @@ export function buildLoopHelpText(): string {
 	return [
 		"Usage:",
 		"  /loopi <goal> [flags]",
-		"  /loopi status | pause | resume [note] | stop",
+		"  /loopi status",
+		"  /loopi pause          Wrap up cleanly, then pause (Esc interrupts immediately)",
+		"  /loopi resume [note]  Continue a paused loop",
+		"  /loopi stop           Wrap up cleanly, then end the loop",
+		"  /loopi stop --now     Abort and end the loop without wrapping up",
 		"",
 		"Flags:",
 		`  --max <N>          Max sessions/legs (default: ${DEFAULT_MAX_LEGS})`,

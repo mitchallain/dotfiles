@@ -7,7 +7,7 @@
  *
  * Usage:
  *   /loopi <goal> [--max 10] [--max-time 90m] [--max-tokens N] [--max-cost USD] [--wrap-at 160k] [--retries 2] [--no-commit]
- *   /loopi status | pause | resume [note] | stop
+ *   /loopi status | pause | resume [note] | stop [--now]
  */
 
 import { randomUUID } from "node:crypto";
@@ -26,13 +26,12 @@ import {
 	buildRetryFeedbackPrompt,
 	evaluateLegChecks,
 	evaluateTurnBudgets,
+	type ExitRequest,
 	extractMessageUsage,
-	formatCostSuffix,
-	formatDuration,
+	formatExitSummary,
 	formatLoopStatus,
-	formatTokens,
 	formatWrapAt,
-	getElapsedMs,
+	type LegCheckFacts,
 	LOOP_ENTRY_TYPE,
 	LOOP_SIGNAL_TOOL,
 	type LoopModelRef,
@@ -140,7 +139,10 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			return;
 		}
 		const raw = formatLoopStatus(state, Date.now());
-		const color = state.status === "paused" || state.wrapUpSent || state.legWrapReason ? "warning" : "accent";
+		const color =
+			state.status === "paused" || state.exitRequest || state.wrapUpSent || state.legWrapReason
+				? "warning"
+				: "accent";
 		const styled = ctx.ui.theme?.fg ? ctx.ui.theme.fg(color, raw) : raw;
 		ctx.ui.setStatus("loop", styled);
 	}
@@ -180,18 +182,75 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		updateStatus(ctx);
 	}
 
-	function pauseLoop(ctx: ExtensionContext, reason: string, notifyLevel: "info" | "warning" = "warning"): void {
+	/** Pass `facts` only when the exit checks passed; without them the pause counts as an interruption. */
+	function pauseLoop(
+		ctx: ExtensionContext,
+		reason: string,
+		notifyLevel: "info" | "warning" = "warning",
+		facts?: LegCheckFacts,
+	): void {
 		if (!state) return;
 		state = {
 			...state,
 			status: "paused",
 			pausedAtMs: Date.now(),
-			pauseRequested: false,
+			exitRequest: undefined,
+			exitReason: undefined,
+			exitNotified: undefined,
+			wrappedUp: facts !== undefined,
 			pauseReason: reason,
 		};
 		persistState();
 		deactivateRuntime(ctx);
-		ctx.ui.notify(`Loop paused (session ${state.leg}/${state.config.maxLegs}): ${reason}`, notifyLevel);
+		const tail = facts ? `\n${formatExitSummary(state, Date.now(), facts)}` : "";
+		ctx.ui.notify(`Loop paused (session ${state.leg}/${state.config.maxLegs}): ${reason}${tail}`, notifyLevel);
+	}
+
+	function endLoop(ctx: ExtensionContext, status: "completed" | "stopped"): void {
+		if (!state) return;
+		state = {
+			...state,
+			status,
+			pausedAtMs: state.pausedAtMs ?? Date.now(),
+			exitRequest: undefined,
+			exitReason: undefined,
+			exitNotified: undefined,
+			pauseReason: undefined,
+		};
+		lastSignal = null;
+		abortedByGraceReason = null;
+		awaitingSettleCommand = false;
+		persistState();
+		deactivateRuntime(ctx);
+	}
+
+	function notifyEnded(ctx: ExtensionContext, headline: string, facts: LegCheckFacts): void {
+		if (!state) return;
+		ctx.ui.notify(`${headline}\n${formatExitSummary(state, Date.now(), facts)}`, "info");
+	}
+
+	function unpauseLoop(ctx: ExtensionContext): void {
+		if (!state) return;
+		const now = Date.now();
+		const extraPaused = state.pausedAtMs != null ? Math.max(0, now - state.pausedAtMs) : 0;
+		// After a clean pause HANDOFF.md is current, so work done from here on needs a new update.
+		const snap = state.wrappedUp ? snapshotHandoff(ctx.cwd) : null;
+		state = {
+			...state,
+			status: "running",
+			pausedAtMs: undefined,
+			pausedDurationMs: state.pausedDurationMs + extraPaused,
+			pauseReason: undefined,
+			wrappedUp: undefined,
+			legRetries: 0,
+			wrapGraceTurns: 0,
+			...(snap ? { handoffPrevMtimeMs: snap.mtimeMs, handoffPrevContent: snap.content } : {}),
+		};
+		lastSignal = null;
+		abortedByGraceReason = null;
+		awaitingSettleCommand = false;
+		persistState();
+		activateRuntime(ctx);
 	}
 
 	async function inspectGit(cwd: string): Promise<GitSnapshot> {
@@ -225,6 +284,33 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			.split(/\r?\n/)
 			.map((l) => l.trim())
 			.filter(Boolean);
+	}
+
+	async function inspectWorkspace(
+		cwd: string,
+		since: LoopState,
+	): Promise<{ snap: HandoffSnapshot; git: GitSnapshot; facts: LegCheckFacts }> {
+		const git = await inspectGit(cwd);
+		const committedFiles = git.inGitRepo ? await getCommittedFilesSince(cwd, since.legStartSha, git.headSha) : [];
+		const snap = snapshotHandoff(cwd);
+		const handoffUpdated =
+			snap.exists &&
+			snap.nonEmpty &&
+			(since.handoffPrevMtimeMs === null ||
+				(snap.mtimeMs !== null && snap.mtimeMs > since.handoffPrevMtimeMs) ||
+				snap.content !== since.handoffPrevContent);
+		return {
+			snap,
+			git,
+			facts: {
+				handoffExists: snap.exists,
+				handoffNonEmpty: snap.nonEmpty,
+				handoffUpdated,
+				trackedDirtyFiles: git.trackedDirtyFiles,
+				headSha: git.headSha,
+				committedFilesSinceLegStart: committedFiles,
+			},
+		};
 	}
 
 	function getLastAssistantStopReason(ctx: ExtensionContext): string | undefined {
@@ -354,6 +440,15 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		currentCtx = undefined;
 	});
 
+	pi.on("session_compact", (_event, ctx) => {
+		if (!state || (state.status !== "running" && state.status !== "paused")) return;
+		if (!state.headsUpSent || state.legWrapReason === "budget") return;
+
+		state = { ...state, headsUpSent: false, wrapUpSent: false, legWrapReason: null };
+		persistState();
+		updateStatus(ctx);
+	});
+
 	pi.on("turn_end", (event, ctx) => {
 		currentCtx = ctx;
 		if (!state || state.status !== "running") return;
@@ -397,6 +492,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			decision.action === "heads_up" ||
 			decision.action === "wrap_context" ||
 			decision.action === "wrap_budget" ||
+			decision.action === "wrap_exit" ||
 			decision.action === "grace_warning"
 		) {
 			nextEntries.push({
@@ -424,17 +520,16 @@ export default function loopExtension(pi: ExtensionAPI): void {
 
 		const lastStopReason = getLastAssistantStopReason(ctx);
 		if (event?.aborted || lastStopReason === "aborted") {
-			pauseLoop(ctx, "Aborted by user (Esc). Run /loopi resume or /loopi stop.", "info");
+			pauseLoop(
+				ctx,
+				"Interrupted (Esc), not wrapped up. Run /loopi resume to continue, /loopi stop to wrap up and end, or /loopi stop --now to end as is.",
+				"info",
+			);
 			return;
 		}
 
 		if (lastStopReason === "error") {
 			pauseLoop(ctx, "Model returned an error. Run /loopi resume when ready.", "warning");
-			return;
-		}
-
-		if (state.pauseRequested) {
-			pauseLoop(ctx, "Paused by user (/loopi pause).", "info");
 			return;
 		}
 
@@ -445,72 +540,114 @@ export default function loopExtension(pi: ExtensionAPI): void {
 		pi.sendUserMessage(`/${LOOP_COMMAND} _settle`, { expandPromptTemplates: true });
 	});
 
+	/** Ask for a graceful exit: wrap up, pass the post-session checks, then pause or stop. */
+	async function requestExit(ctx: ExtensionCommandContext, action: ExitRequest): Promise<void> {
+		if (!state) return;
+		const busy = Boolean(ctx.isIdle && !ctx.isIdle());
+
+		if (state.status === "paused") {
+			if (state.wrappedUp) {
+				endLoop(ctx, "stopped");
+				notifyEnded(ctx, "Loop stopped by user.", (await inspectWorkspace(ctx.cwd, state)).facts);
+				return;
+			}
+			if (busy) {
+				ctx.ui.notify(
+					"Wait for the current response to finish before running /loopi stop, or use /loopi stop --now.",
+					"warning",
+				);
+				return;
+			}
+			unpauseLoop(ctx);
+		}
+
+		state = { ...state, exitRequest: action, exitReason: undefined, exitNotified: false, legRetries: 0 };
+		persistState();
+		updateStatus(ctx);
+
+		if (busy || awaitingSettleCommand) {
+			ctx.ui.notify(
+				action === "pause"
+					? "Loop will wrap up, then pause (Esc interrupts immediately)."
+					: "Loop will wrap up, then stop (/loopi stop --now ends it immediately).",
+				"info",
+			);
+			return;
+		}
+		await handleSettle(ctx);
+	}
+
 	async function handleSettle(ctx: ExtensionCommandContext): Promise<void> {
-		awaitingSettleCommand = false;
+		if (!state || state.status !== "running") {
+			awaitingSettleCommand = false;
+			return;
+		}
+
+		// Stay "awaiting" while inspecting, so a pause/stop issued meanwhile only records its request.
+		awaitingSettleCommand = true;
+		let workspace: Awaited<ReturnType<typeof inspectWorkspace>>;
+		try {
+			workspace = await inspectWorkspace(ctx.cwd, state);
+		} finally {
+			awaitingSettleCommand = false;
+		}
+		// `/loopi stop --now` may have ended the loop during the inspection.
 		if (!state || state.status !== "running") return;
+		const { snap, git, facts } = workspace;
 
 		const signal = lastSignal;
 		lastSignal = null;
 
-		if (signal?.status === "pause") {
-			pauseLoop(ctx, signal.reason ?? "Paused by model signal.", "info");
-			return;
+		if (signal?.status === "pause" && !state.exitRequest) {
+			state = { ...state, exitRequest: "pause", exitReason: signal.reason ?? "Paused by model signal.", exitNotified: true };
 		}
-
-		const snap = snapshotHandoff(ctx.cwd);
-		const git = await inspectGit(ctx.cwd);
-		const committedFiles = git.inGitRepo
-			? await getCommittedFilesSince(ctx.cwd, state.legStartSha, git.headSha)
-			: [];
-		const handoffUpdated =
-			snap.exists &&
-			snap.nonEmpty &&
-			(state.handoffPrevMtimeMs === null ||
-				(snap.mtimeMs !== null && snap.mtimeMs > state.handoffPrevMtimeMs) ||
-				snap.content !== state.handoffPrevContent);
 
 		const isDone = signal?.status === "done";
 		const isBudgetEnd = state.legWrapReason === "budget" || state.leg >= state.config.maxLegs;
-		const checkMode = isDone ? "done" : isBudgetEnd ? "budget_end" : "handoff";
-
-		const check = evaluateLegChecks(state, checkMode, {
-			handoffExists: snap.exists,
-			handoffNonEmpty: snap.nonEmpty,
-			handoffUpdated,
-			trackedDirtyFiles: git.trackedDirtyFiles,
-			headSha: git.headSha,
-			committedFilesSinceLegStart: committedFiles,
-		});
+		const { exitRequest } = state;
+		const checkMode = isDone ? "done" : exitRequest || isBudgetEnd ? "exit" : "handoff";
+		const check = evaluateLegChecks(state, checkMode, facts);
 
 		if (!check.ok) {
-			if (state.legRetries < state.config.retries) {
-				state = { ...state, legRetries: state.legRetries + 1 };
+			// The model may settle before hearing about the exit; telling it now is not a retry.
+			const firstNotice = Boolean(exitRequest) && !state.exitNotified;
+			if (firstNotice || state.legRetries < state.config.retries) {
+				state = {
+					...state,
+					legRetries: state.legRetries + (firstNotice ? 0 : 1),
+					...(exitRequest ? { exitNotified: true } : {}),
+				};
+				// Keep "done" through the fix-up, or the next settle would start another session.
+				if (isDone) lastSignal = signal;
 				persistState();
 				updateStatus(ctx);
-				pi.sendUserMessage(buildRetryFeedbackPrompt(check.issues));
+				pi.sendUserMessage(buildRetryFeedbackPrompt(check.issues, exitRequest));
 				return;
 			}
-			pauseLoop(ctx, `Post-session check failed: ${check.issues.join(" | ")}`, "warning");
+			const hint =
+				exitRequest === "stop" ? ". Run /loopi stop to try again, or /loopi stop --now to end as is." : "";
+			pauseLoop(ctx, `Post-session check failed: ${check.issues.join(" | ")}${hint}`, "warning");
 			return;
 		}
-
-		const summaryTail = `${state.leg} session(s) · ${formatDuration(getElapsedMs(state, Date.now()))} · ${formatTokens(state.totalTokens)} new tokens${formatCostSuffix(state.totalCost)}`;
 
 		if (checkMode === "done") {
-			state = { ...state, status: "completed", pauseRequested: false, pauseReason: undefined };
-			persistState();
-			deactivateRuntime(ctx);
-			const reasonSuffix = signal?.reason ? ` — ${signal.reason}` : "";
-			ctx.ui.notify(`Loop completed (${summaryTail})${reasonSuffix}. HANDOFF.md preserved on disk.`, "info");
+			endLoop(ctx, "completed");
+			notifyEnded(ctx, `Loop completed${signal?.reason ? `: ${signal.reason}` : "."}`, facts);
 			return;
 		}
 
-		if (checkMode === "budget_end") {
-			const endReason = state.budgetHitReason ?? `reached max sessions (${state.leg}/${state.config.maxLegs})`;
-			state = { ...state, status: "stopped", pauseRequested: false, pauseReason: undefined };
-			persistState();
-			deactivateRuntime(ctx);
-			ctx.ui.notify(`Loop finished: ${endReason} (${summaryTail}). HANDOFF.md preserved on disk.`, "info");
+		if (exitRequest === "pause") {
+			pauseLoop(ctx, state.exitReason ?? "Paused by user.", "info", facts);
+			return;
+		}
+
+		if (checkMode === "exit") {
+			const headline =
+				exitRequest === "stop"
+					? "Loop stopped by user."
+					: `Loop finished: ${state.budgetHitReason ?? `reached max sessions (${state.leg}/${state.config.maxLegs})`}`;
+			endLoop(ctx, "stopped");
+			notifyEnded(ctx, headline, facts);
 			return;
 		}
 
@@ -528,7 +665,6 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			wrapGraceTurns: 0,
 			legWrapReason: null,
 			budgetHitReason: undefined,
-			pauseRequested: false,
 			pauseReason: undefined,
 			lastCountedMessageEntryId: undefined,
 			model: captureModel(ctx) ?? state.model,
@@ -570,14 +706,15 @@ export default function loopExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand(LOOP_COMMAND, {
-		description: "Run a context-aware multi-session relay loop (/loopi <goal> [flags] | status | pause | resume | stop)",
+		description: "Run a context-aware multi-session relay loop (/loopi <goal> [flags] | status | pause | resume | stop [--now])",
 		getArgumentCompletions(prefix: string): AutocompleteItem[] | null {
 			const trimmed = prefix.trimStart();
 			const subcommands: AutocompleteItem[] = [
 				{ value: "status", label: "status — show active loop progress and budgets" },
-				{ value: "pause", label: "pause — pause loop after current session" },
+				{ value: "pause", label: "pause — wrap up cleanly, then pause" },
 				{ value: "resume", label: "resume [note] — resume a paused loop" },
-				{ value: "stop", label: "stop — terminate the active loop" },
+				{ value: "stop", label: "stop — wrap up cleanly, then end the loop" },
+				{ value: "stop --now", label: "stop --now — abort and end the loop without wrapping up" },
 			];
 			const flags: AutocompleteItem[] = [
 				{ value: "--max ", label: "--max <N> — max sessions (default 10)" },
@@ -641,16 +778,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 					ctx.ui.notify("No running loop to pause.", "warning");
 					return;
 				}
-				if (ctx.isIdle && !ctx.isIdle()) {
-					state = { ...state, pauseRequested: true };
-					persistState();
-					ctx.ui.notify(
-						"Loop will pause after the current session settles (press Esc to pause immediately).",
-						"info",
-					);
-				} else {
-					pauseLoop(ctx, "Paused by user (/loopi pause).", "info");
-				}
+				await requestExit(ctx, "pause");
 				return;
 			}
 
@@ -659,17 +787,18 @@ export default function loopExtension(pi: ExtensionAPI): void {
 					ctx.ui.notify("No active loop to stop.", "warning");
 					return;
 				}
-				const wasBusy = ctx.isIdle && !ctx.isIdle();
-				state = { ...state, status: "stopped", pauseRequested: false, pauseReason: undefined };
-				awaitingSettleCommand = false;
-				abortedByGraceReason = null;
-				lastSignal = null;
-				persistState();
-				deactivateRuntime(ctx);
-				if (wasBusy) {
-					ctx.abort?.();
+				if (!parsed.now) {
+					await requestExit(ctx, "stop");
+					return;
 				}
-				ctx.ui.notify("Loop stopped. HANDOFF.md preserved on disk.", "info");
+				// While paused, a busy agent is the user's own conversation, so leave it running.
+				const abortRun = state.status === "running" && ctx.isIdle && !ctx.isIdle();
+				endLoop(ctx, "stopped");
+				if (abortRun) {
+					ctx.abort?.();
+					await ctx.waitForIdle?.();
+				}
+				notifyEnded(ctx, "Loop stopped immediately, without wrap-up.", (await inspectWorkspace(ctx.cwd, state)).facts);
 				return;
 			}
 
@@ -682,23 +811,7 @@ export default function loopExtension(pi: ExtensionAPI): void {
 					ctx.ui.notify("Wait for the current response to finish before running /loopi resume.", "warning");
 					return;
 				}
-				const now = Date.now();
-				const extraPaused = state.pausedAtMs != null ? Math.max(0, now - state.pausedAtMs) : 0;
-				state = {
-					...state,
-					status: "running",
-					pausedAtMs: undefined,
-					pausedDurationMs: state.pausedDurationMs + extraPaused,
-					pauseRequested: false,
-					pauseReason: undefined,
-					legRetries: 0,
-					wrapGraceTurns: 0,
-				};
-				lastSignal = null;
-				abortedByGraceReason = null;
-				awaitingSettleCommand = false;
-				persistState();
-				activateRuntime(ctx);
+				unpauseLoop(ctx);
 				pi.sendUserMessage(buildResumePrompt(state, parsed.note));
 				return;
 			}
@@ -721,11 +834,26 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			}
 
 			const git = await inspectGit(ctx.cwd);
+			// Exit checks require a clean tree, so earlier edits would end up in the loop's commits.
+			if (parsed.config.commit && git.trackedDirtyFiles.length > 0) {
+				const files = git.trackedDirtyFiles;
+				const extra = files.length > 5 ? ` (+${files.length - 5} more)` : "";
+				ctx.ui.notify(
+					`Loop not started: uncommitted changes in ${files.slice(0, 5).join(", ")}${extra}. Commit or stash them first, or use --no-commit.`,
+					"error",
+				);
+				return;
+			}
+			const priorHandoff = snapshotHandoff(ctx.cwd);
 			const summary = buildPreflightSummary(parsed.config, {
 				inGitRepo: git.inGitRepo,
 				baseSha: git.headSha,
 				dirtyTrackedCount: git.trackedDirtyFiles.length,
 				modelUnpriced: isModelUnpriced(ctx),
+				handoffAgeMs:
+					priorHandoff.nonEmpty && priorHandoff.mtimeMs !== null
+						? Math.max(0, Date.now() - priorHandoff.mtimeMs)
+						: null,
 			});
 
 			const confirmed = await ctx.ui.confirm("Start loop?", summary);
@@ -755,7 +883,6 @@ export default function loopExtension(pi: ExtensionAPI): void {
 				wrapUpSent: false,
 				wrapGraceTurns: 0,
 				legWrapReason: null,
-				pauseRequested: false,
 				model: captureModel(ctx),
 				thinkingLevel: captureThinkingLevel(),
 			};

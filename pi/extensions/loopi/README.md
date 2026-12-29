@@ -16,7 +16,7 @@ baton-passing.
 /loopi status
 /loopi pause
 /loopi resume [note]
-/loopi stop
+/loopi stop [--now]
 ```
 
 Examples:
@@ -41,26 +41,28 @@ Examples:
 
 ## How it works
 
-1. **Pre-flight confirmation:** Shows a compact modal summarizing the goal,
-   budgets, `--wrap-at`, base git SHA (recorded for rollback reference in
-   `HANDOFF.md`), and any dirty tracked files.
+1. **Pre-flight confirmation:** Refuses to start while tracked files have
+   uncommitted changes, so your edits never end up in the loop's commits
+   (untracked files are fine; `--no-commit` only warns). Then shows a compact
+   modal summarizing the goal, budgets, `--wrap-at`, and base git SHA (recorded
+   for rollback reference in `HANDOFF.md`).
 2. **Two-stage context awareness (`turn_end`, prompt-cache friendly):**
    - **~75% of `--wrap-at`** (default `120k`): injects a one-shot heads-up so
      the model avoids starting a large new subtask and can wrap up at a natural
      boundary.
-   - **100% of `--wrap-at`** (default `160k`): injects a firm wrap-up directive
-     with a bounded grace window (12 turns / `+60k` tokens) and a final warning
-     when 2 turns remain. Exceeding the grace window aborts and pauses so you
-     can inspect the working tree.
-   - **Outer budget hit (`--max-time`, `--max-tokens`, `--max-cost`):** triggers
-     the same graceful wrap-up (6-turn grace window with a 2-turn final warning),
-     then stops cleanly.
+   - **100% of `--wrap-at`** (default `160k`): repeats the wrap-up directive on
+     every continuing turn until the model stops or Pi compacts the context.
+     Loopi never aborts for context usage alone. Successful compaction resets
+     both context warnings without resetting the loop budgets.
+   - **Outer budget hit (`--max-time`, `--max-tokens`, `--max-cost`):** gives
+     the model 6 turns to finish the run, with a final warning at 2 turns
+     remaining. If the model keeps going, Loopi aborts and pauses the loop.
 3. **End-of-session signaling (`loop_signal` tool):**
    - Registered with `defaultActive: false` (0 token overhead outside loops) and
      `terminate: true` (no wasted follow-up turn).
    - `loop_signal({ status: "done", reason? })` — overall goal is finished.
    - `loop_signal({ status: "pause", reason? })` — hit a `[pause]`/`[review]`
-     gate or needs human input (resume later with `/loopi resume [note]`).
+     gate or needs human input. Pauses after the same checks as `/loopi pause`.
    - Stopping normally without calling `loop_signal` is an **implicit handoff**
      to the next fresh session.
 4. **Post-session sanity checks & baton-pass:**
@@ -74,8 +76,46 @@ Examples:
      (`pi-loop-state`) — no `.git/` writes and no extra state files on disk.
      `HANDOFF.md` stays on disk after termination with the commit log and
      starting `baseSha`.
-5. **Human interruption:** Pressing `Esc` mid-session pauses the loop cleanly
-   (elapsed timer freezes while paused).
+
+## Pausing and stopping
+
+| Command | What happens | Resumable |
+|---|---|---|
+| `Esc` | Interrupts immediately; files are left as they are | Yes |
+| `/loopi pause` | The model wraps up, then the loop pauses | Yes |
+| `/loopi stop` | The model wraps up, then the loop ends | No |
+| `/loopi stop --now` | Aborts and ends the loop; files are left as they are | No |
+
+`pause` and `stop` let the current turn finish, then repeat a wrap-up directive
+on every turn until the model settles. No further session starts. If the checks
+still fail after `--retries`, the loop pauses and reports what is missing.
+
+`/loopi stop` on a cleanly paused loop ends it at once. On an interrupted loop it
+runs the checks and asks the model to wrap up only if they fail.
+
+| Exit | `HANDOFF.md` | Git (unless `--no-commit`) |
+|---|---|---|
+| Handoff to next session | Updated this session | New commit, no uncommitted tracked files |
+| `pause`, `stop`, budget or `--max` reached | Updated this session | No uncommitted tracked files |
+| Done in session 2 or later | Updated this session | No uncommitted tracked files |
+| Done in session 1 | Not checked | No uncommitted tracked files |
+| `Esc`, `stop --now` | Not checked | Not checked |
+
+Every exit restores normal mode, disables `loop_signal`, and freezes the timer.
+
+## HANDOFF.md
+
+Loopi only checks that the file is non-empty and was updated; its format is up to
+the model. If it already exists when the loop starts, pre-flight says so, and the
+model is told to treat it as background (the loop goal takes priority), keep its
+organization and still-relevant content, and correct what the loop made stale.
+
+No backup file is written, but the original text is kept in the first session's
+`pi-loop-state` entry:
+
+```bash
+jq -rn 'first(inputs | select(.customType == "pi-loop-state")) | .data.handoffPrevContent' <first-session>.jsonl
+```
 
 ## Statusline & Mode Coordination
 

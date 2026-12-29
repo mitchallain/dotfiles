@@ -8,8 +8,6 @@ import {
 	buildLegPrompt,
 	buildPreflightSummary,
 	buildWrapUpMessage,
-	CONTEXT_GRACE_FINAL_WARN_REMAINING,
-	CONTEXT_GRACE_TURNS,
 	DEFAULT_MAX_LEGS,
 	DEFAULT_MAX_TIME_MS,
 	DEFAULT_RETRIES,
@@ -62,7 +60,6 @@ function makeBaseState(overrides: Partial<LoopState> = {}): LoopState {
 		wrapUpSent: false,
 		wrapGraceTurns: 0,
 		legWrapReason: null,
-		pauseRequested: false,
 		...overrides,
 	};
 }
@@ -94,7 +91,8 @@ test("parseLoopArgs handles subcommands, quoted goals, and flags in any position
 	assert.deepEqual(parseLoopArgs(""), { kind: "help" });
 	assert.deepEqual(parseLoopArgs("status"), { kind: "status" });
 	assert.deepEqual(parseLoopArgs("pause"), { kind: "pause" });
-	assert.deepEqual(parseLoopArgs("stop"), { kind: "stop" });
+	assert.deepEqual(parseLoopArgs("stop"), { kind: "stop", now: false });
+	assert.deepEqual(parseLoopArgs("stop --now"), { kind: "stop", now: true });
 	assert.deepEqual(parseLoopArgs("resume focus on tests"), { kind: "resume", note: "focus on tests" });
 
 	const parsed = parseLoopArgs(
@@ -154,6 +152,7 @@ test("formatLoopStatus includes token and cost budgets when provided", () => {
 
 	const wrapping = makeBaseState({ wrapUpSent: true });
 	assert.equal(formatLoopStatus(wrapping, now), "loop 2/10 [wrap] · 14m/1h30m · 245k new ($1.82)");
+	assert.match(formatLoopStatus(makeBaseState({ exitRequest: "stop", wrapUpSent: true }), now), /^loop 2\/10 \[stopping\]/);
 });
 
 test("formatLoopStatus hides zero cost unless --max-cost is set", () => {
@@ -187,7 +186,24 @@ test("buildPreflightSummary warns when --max-cost cannot trigger", () => {
 	assert.doesNotMatch(buildPreflightSummary(config, { ...facts, modelUnpriced: true }), /never trigger/);
 });
 
-test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and aborts after grace window", () => {
+test("a HANDOFF.md that predates the loop is announced, treated as background, and preserved", () => {
+	const { config } = makeBaseState();
+	const facts = { inGitRepo: true, baseSha: "aaaa1111", dirtyTrackedCount: 0 };
+	assert.match(
+		buildPreflightSummary(config, { ...facts, handoffAgeMs: 3.5 * 86_400_000 }),
+		/HANDOFF\.md: exists \(modified 3 days ago\)/,
+	);
+	assert.doesNotMatch(buildPreflightSummary(config, { ...facts, handoffAgeMs: null }), /HANDOFF/);
+
+	const first = makeBaseState({ leg: 1 });
+	const withPrior = buildLegPrompt(first, { hasHandoff: true, hasDesign: false });
+	assert.match(withPrior, /goal above takes priority over any next steps/);
+	assert.match(withPrior, /Keep HANDOFF\.md's existing organization/);
+	const withoutPrior = buildLegPrompt(first, { hasHandoff: false, hasDesign: false });
+	assert.doesNotMatch(withoutPrior, /already existed|existing organization/);
+});
+
+test("evaluateTurnBudgets sends one heads-up and repeats context wrap-up without a turn or token cutoff", () => {
 	let s = makeBaseState({ totalTokens: 0, totalCost: 0 });
 
 	// Below 75% (120k) -> silent
@@ -242,7 +258,7 @@ test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and a
 	assert.equal(r.decision.action, "none");
 	s = r.nextState;
 
-	// 100% (160k) -> wrap-up (includes grace turn count)
+	// 100% (160k) -> wrap-up
 	r = evaluateTurnBudgets(s, {
 		contextTokens: 162_000,
 		contextWindow: 200_000,
@@ -253,32 +269,28 @@ test("evaluateTurnBudgets fires one-shot heads-up at 75%, wrap-up at 100%, and a
 		isContinuing: true,
 	});
 	assert.equal(r.decision.action, "wrap_context");
-	assert.match(r.decision.message, new RegExp(`${CONTEXT_GRACE_TURNS} tool turns remaining`));
+	assert.doesNotMatch(r.decision.message, /turns remaining|abort|final warning/i);
 	assert.equal(r.nextState.legWrapReason, "context");
 	s = r.nextState;
 
-	// Grace turns -> final warning at CONTEXT_GRACE_FINAL_WARN_REMAINING, aborts at CONTEXT_GRACE_TURNS
-	const warnTurn = CONTEXT_GRACE_TURNS - CONTEXT_GRACE_FINAL_WARN_REMAINING;
-	for (let i = 1; i <= CONTEXT_GRACE_TURNS; i++) {
-		r = evaluateTurnBudgets(s, {
-			contextTokens: 165_000 + i * 1000,
-			contextWindow: 200_000,
-			nowMs: 140_000 + i * 1000,
-			turnTokens: 1_000,
-			turnCost: 0.01,
-			messageEntryId: `g${i}`,
-			isContinuing: true,
-		});
+	// Keep going past both former cutoffs (12 turns and 60k extra tokens).
+	const turn = {
+		contextWindow: 300_000,
+		nowMs: 150_000,
+		turnTokens: 5_000,
+		turnCost: 0.01,
+		isContinuing: true,
+	};
+	for (let i = 1; i <= 16; i++) {
+		r = evaluateTurnBudgets(s, { ...turn, contextTokens: 162_000 + i * 5_000 });
+		assert.equal(r.decision.action, "wrap_context");
+		assert.match(r.decision.message, /update HANDOFF\.md/);
 		s = r.nextState;
-		if (i === warnTurn) {
-			assert.equal(r.decision.action, "grace_warning");
-			assert.equal(r.decision.remainingTurns, CONTEXT_GRACE_FINAL_WARN_REMAINING);
-		} else if (i < CONTEXT_GRACE_TURNS) {
-			assert.equal(r.decision.action, "none");
-		} else {
-			assert.equal(r.decision.action, "abort_grace");
-		}
 	}
+
+	assert.equal(evaluateTurnBudgets(s, { ...turn, contextTokens: null }).decision.action, "wrap_context");
+	r = evaluateTurnBudgets(s, { ...turn, contextTokens: 245_000, isContinuing: false });
+	assert.equal(r.decision.action, "none");
 });
 
 test("evaluateTurnBudgets triggers graceful wrap-up on outer cost/token/time caps", () => {
@@ -393,16 +405,24 @@ test("evaluateLegChecks validates HANDOFF.md freshness, clean tree, new commit, 
 	assert.equal(bad.ok, false);
 	assert.equal(bad.issues.length, 4);
 
-	// On "done", a clean repo with no new commit in this leg is allowed (e.g. final leg found everything already done)
-	const doneOk = evaluateLegChecks(s, "done", {
+	const unchanged = {
 		handoffExists: true,
 		handoffNonEmpty: true,
-		handoffUpdated: false,
+		handoffUpdated: true,
 		trackedDirtyFiles: [],
 		headSha: s.legStartSha,
 		committedFilesSinceLegStart: [],
-	});
-	assert.equal(doneOk.ok, true);
+	};
+	// Only a handoff needs a new commit (a final leg may find everything already done)
+	assert.equal(evaluateLegChecks(s, "handoff", unchanged).ok, false);
+	assert.equal(evaluateLegChecks(s, "done", unchanged).ok, true);
+	assert.equal(evaluateLegChecks(s, "exit", unchanged).ok, true);
+
+	// "done" needs a current HANDOFF.md only once an earlier leg has written one
+	const stale = { ...unchanged, handoffUpdated: false };
+	assert.equal(evaluateLegChecks(s, "done", stale).ok, false);
+	assert.equal(evaluateLegChecks(makeBaseState({ leg: 1 }), "done", stale).ok, true);
+	assert.equal(evaluateLegChecks(makeBaseState({ leg: 1 }), "exit", stale).ok, false);
 });
 
 function makeExtensionHarness(opts: {
@@ -435,6 +455,7 @@ function makeExtensionHarness(opts: {
 	let activeTools = ["read", "bash", "edit", "write"];
 	let lastStopReason: string | undefined = "stop";
 	let abortCount = 0;
+	let idle = true;
 	let newSessionCalls = 0;
 	let setupEntries: any[] = [];
 	let gitState = {
@@ -506,7 +527,10 @@ function makeExtensionHarness(opts: {
 	const ctx = {
 		cwd: opts.cwd,
 		hasUI: true,
-		isIdle: () => true,
+		isIdle: () => idle,
+		async waitForIdle() {
+			idle = true;
+		},
 		get model() {
 			return currentModel;
 		},
@@ -586,6 +610,9 @@ function makeExtensionHarness(opts: {
 		get setupEntries() {
 			return setupEntries;
 		},
+		setIdle(value: boolean) {
+			idle = value;
+		},
 		setStopReason(reason: string) {
 			lastStopReason = reason;
 		},
@@ -598,11 +625,42 @@ function makeExtensionHarness(opts: {
 			}
 			return handlers.get("session_start")?.(event, ctx);
 		},
+		emitCompact: () => handlers.get("session_compact")?.({ reason: "threshold" }, ctx),
 		emitTurnEnd: (event: any) => handlers.get("turn_end")?.(event, ctx),
 		emitSettled: (event: any = {}) => handlers.get("agent_settled")?.(event, ctx),
 		emitShutdown: () => handlers.get("session_shutdown")?.({}, ctx),
 	};
 }
+
+test("compaction re-arms context warnings without resetting loop budgets", async (t) => {
+	const h = makeExtensionHarness({ cwd: tmpdir() });
+	t.after(h.emitShutdown);
+	await h.emitSessionStart();
+	await h.runLoop("Task --max-cost 2");
+	const turn = (tokens: number, cost = 0) => {
+		h.ctx.getContextUsage = () => ({ tokens, contextWindow: 200_000 });
+		const result = h.emitTurnEnd({
+			message: { role: "assistant", usage: { cost: { total: cost } } },
+			toolResults: [{}],
+		});
+		return result.entries.find((entry: any) => entry.customType === "pi-loop-awareness")?.content;
+	};
+
+	assert.match(turn(161_000, 1), /Loop wrap-up/);
+	assert.match(turn(165_000), /Loop wrap-up/);
+	assert.match(h.statuses.get("loop") ?? "", /\[wrap\]/);
+	h.emitCompact();
+	assert.doesNotMatch(h.statuses.get("loop") ?? "", /\[wrap\]/);
+	assert.equal(h.entries.at(-1).data.legWrapReason, null);
+	assert.equal(turn(40_000), undefined);
+	assert.match(turn(125_000), /Loop context awareness/);
+	assert.match(turn(162_000), /Loop wrap-up/);
+	assert.equal(h.abortCount, 0);
+
+	assert.match(turn(165_000, 1), /cost budget reached/);
+	h.emitCompact();
+	assert.match(h.statuses.get("loop") ?? "", /\[wrap\]/);
+});
 
 test("full relay flow: start -> retry missing handoff -> handoff to leg 2 -> leg 2 restore -> done", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-loop-test-"));
@@ -687,10 +745,16 @@ test("full relay flow: start -> retry missing handoff -> handoff to leg 2 -> leg
 		assert.deepEqual(h3.setThinkingCalls, []);
 		h3.emitShutdown();
 
+		// "done" with leg 1's stale HANDOFF.md -> fix-up first, and "done" is remembered through it
 		const toolRes = await h2.callSignalTool({ status: "done", reason: "All phases complete" });
 		assert.equal(toolRes.terminate, true);
 		h2.emitSettled({ aborted: false });
 		await h2.runLoop("_settle");
+		assert.match(h2.sentUserMessages.at(-1)?.msg ?? "", /HANDOFF\.md was not updated/);
+		writeFileSync(handoffPath, "# Handoff\nAll phases done.\n");
+		h2.emitSettled({ aborted: false });
+		await h2.runLoop("_settle");
+		assert.equal(h2.newSessionCalls, 0);
 
 		assert.equal(h2.modeEvents.at(-1)?.mode, "normal");
 		assert.ok(!h2.activeTools.includes(LOOP_SIGNAL_TOOL));
@@ -725,8 +789,9 @@ test("Esc abort pauses loop cleanly and /loopi resume + /loopi stop work", async
 		assert.ok(h.activeTools.includes(LOOP_SIGNAL_TOOL));
 		assert.match(h.sentUserMessages.at(-1)?.msg ?? "", /skip flaky test/);
 
-		// Stop cleans everything up
-		await h.runLoop("stop");
+		// Forced stop ends it with no wrap-up
+		await h.runLoop("stop --now");
+		assert.match(h.notices.at(-1)?.msg ?? "", /without wrap-up[\s\S]*HANDOFF\.md: none/);
 		assert.equal(h.modeEvents.at(-1)?.mode, "normal");
 		assert.ok(!h.activeTools.includes(LOOP_SIGNAL_TOOL));
 		assert.equal(h.statuses.get("loop"), undefined);
@@ -735,4 +800,158 @@ test("Esc abort pauses loop cleanly and /loopi resume + /loopi stop work", async
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+async function withLoop(
+	args: string,
+	fn: (h: ReturnType<typeof makeExtensionHarness>, writeHandoff: (text: string) => void) => Promise<void>,
+): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "pi-loop-test-"));
+	const h = makeExtensionHarness({ cwd: dir });
+	try {
+		await h.emitSessionStart();
+		await h.runLoop(args);
+		await fn(h, (text) => writeFileSync(join(dir, "HANDOFF.md"), text));
+	} finally {
+		h.emitShutdown();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const lastState = (h: ReturnType<typeof makeExtensionHarness>) => h.entries.at(-1).data as LoopState;
+const settle = async (h: ReturnType<typeof makeExtensionHarness>) => {
+	h.setIdle(true);
+	h.emitSettled({ aborted: false });
+	await h.runLoop("_settle");
+};
+const toolTurn = (h: ReturnType<typeof makeExtensionHarness>): string | undefined =>
+	h
+		.emitTurnEnd({ message: { role: "assistant" }, toolResults: [{}] })
+		.entries.find((e: any) => e.customType === "pi-loop-awareness")?.content;
+
+for (const action of ["pause", "stop"] as const) {
+	test(`/loopi ${action} wraps up through compaction and never starts another session`, async () => {
+		await withLoop("Refactor module", async (h, writeHandoff) => {
+			h.setIdle(false);
+			await h.runLoop(action);
+			assert.equal(h.abortCount, 0);
+			assert.equal(lastState(h).status, "running");
+
+			const directive = new RegExp(`asked to ${action} this loop`);
+			assert.match(toolTurn(h) ?? "", directive);
+			h.emitCompact();
+			assert.match(toolTurn(h) ?? "", directive);
+
+			// Unmet checks are sent back to the model instead of exiting
+			await settle(h);
+			assert.match(h.sentUserMessages.at(-1)?.msg ?? "", new RegExp(`about to ${action}`));
+			assert.equal(lastState(h).legRetries, 1);
+
+			writeHandoff("current");
+			await settle(h);
+			assert.equal(lastState(h).status, action === "pause" ? "paused" : "stopped");
+			assert.equal(h.newSessionCalls, 0);
+			assert.equal(h.modeEvents.at(-1)?.mode, "normal");
+			assert.ok(!h.activeTools.includes(LOOP_SIGNAL_TOOL));
+			assert.match(h.notices.at(-1)?.msg ?? "", /no uncommitted tracked changes · HANDOFF\.md: updated/);
+		});
+	});
+}
+
+test("a cleanly paused loop stops at once, and resuming it requires a fresh HANDOFF.md", async () => {
+	for (const resume of [false, true]) {
+		await withLoop("Refactor module", async (h, writeHandoff) => {
+			writeHandoff("before pause");
+			await h.runLoop("pause");
+			assert.equal(lastState(h).wrappedUp, true);
+
+			// The user's own edits while paused must not be sent to the model to commit
+			if (!resume) h.gitState.dirtyFiles = ["mine.ts"];
+			if (resume) await h.runLoop("resume");
+			const sent = h.sentUserMessages.length;
+			await h.runLoop("stop");
+			if (resume) {
+				assert.equal(lastState(h).status, "running");
+				assert.match(h.sentUserMessages.at(-1)?.msg ?? "", /HANDOFF\.md was not updated/);
+			} else {
+				assert.equal(lastState(h).status, "stopped");
+				assert.equal(h.sentUserMessages.length, sent);
+				assert.match(h.notices.at(-1)?.msg ?? "", /1 uncommitted tracked/);
+			}
+		});
+	}
+});
+
+test("stopping an interrupted loop asks for a wrap-up even with --retries 0, then pauses if it fails", async () => {
+	await withLoop("Refactor module --retries 0", async (h) => {
+		h.setStopReason("aborted");
+		h.emitSettled({ aborted: true });
+		assert.equal(lastState(h).wrappedUp, false);
+		h.setStopReason("stop");
+
+		await h.runLoop("stop");
+		assert.match(h.sentUserMessages.at(-1)?.msg ?? "", /about to stop/);
+		await settle(h);
+		assert.equal(lastState(h).status, "paused");
+		assert.match(h.notices.at(-1)?.msg ?? "", /stop --now to end as is/);
+	});
+});
+
+test("a model pause signal goes through the same checks and keeps its reason", async () => {
+	await withLoop("Refactor module", async (h, writeHandoff) => {
+		await h.callSignalTool({ status: "pause", reason: "Need API decision" });
+		await settle(h);
+		assert.match(h.sentUserMessages.at(-1)?.msg ?? "", /about to pause/);
+		writeHandoff("waiting on decision");
+		await settle(h);
+		assert.equal(lastState(h).status, "paused");
+		assert.match(h.notices.at(-1)?.msg ?? "", /Need API decision/);
+	});
+});
+
+test("exit commands issued during the settle checks still win", async () => {
+	for (const args of ["stop", "stop --now"]) {
+		await withLoop("Refactor module", async (h, writeHandoff) => {
+			writeHandoff("current");
+			h.gitState.headSha = "bbbb1111";
+			h.emitSettled({ aborted: false });
+			const settling = h.runLoop("_settle");
+			await h.runLoop(args);
+			await settling;
+			assert.equal(h.newSessionCalls, 0);
+			assert.equal(lastState(h).status, "stopped");
+		});
+	}
+});
+
+test("/loopi stop --now aborts a running loop but not the user's own chat while paused", async () => {
+	await withLoop("Refactor module", async (h, writeHandoff) => {
+		h.setIdle(false);
+		await h.runLoop("stop --now");
+		assert.equal(h.abortCount, 1);
+		assert.equal(lastState(h).status, "stopped");
+
+		h.setIdle(true);
+		writeHandoff("current");
+		await h.runLoop("Another task");
+		writeHandoff("current, updated");
+		await h.runLoop("pause");
+		h.setIdle(false);
+		await h.runLoop("stop --now");
+		assert.equal(h.abortCount, 1);
+		assert.equal(lastState(h).status, "stopped");
+	});
+});
+
+test("a loop refuses to start on uncommitted tracked changes unless --no-commit", async () => {
+	const h = makeExtensionHarness({ cwd: tmpdir(), git: { dirtyFiles: ["mine.ts"] } });
+	await h.emitSessionStart();
+	await h.runLoop("Refactor module");
+	assert.equal(h.entries.length, 0);
+	assert.equal(h.sentUserMessages.length, 0);
+	assert.match(h.notices.at(-1)?.msg ?? "", /not started: uncommitted changes in mine\.ts/);
+
+	await h.runLoop("Refactor module --no-commit");
+	assert.equal(h.sentUserMessages.length, 1);
+	h.emitShutdown();
 });
