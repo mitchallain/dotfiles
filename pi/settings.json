@@ -26,7 +26,8 @@
     "npm:@fitchmultz/pi-stash",
     "npm:@plannotator/pi-extension",
     "npm:pi-scheduler",
-    "npm:pi-claude-bridge"
+    "npm:pi-claude-bridge",
+    "npm:pi-antigravity"
   ],
   "hideThinkingBlock": false,
   "httpIdleTimeoutMs": 960000,
@@ -42,10 +43,11 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultProvider": "openai",
-  "defaultModel": "gpt-6.3-astra",
+  "defaultProvider": "antigravity",
+  "defaultModel": "gemini-4-neon",
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.91.0",
     "{\"source\":\"npm:@fitchmultz/pi-stash\",\"scope\":\"user\"}": "0.4.17"
-  }
+  },
+  "deviceId": "eed4b291-78de-421f-b50e-d34bf0404182"
 }
